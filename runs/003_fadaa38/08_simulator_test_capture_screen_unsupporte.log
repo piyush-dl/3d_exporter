@@ -1,0 +1,8 @@
+com.apple.CoreSimulator.SimRuntime.iOS-26-2 iPhone 16 Pro Max
+/Users/runner/work/3d_exporter/3d_exporter/StrayScannerTests/StrayScannerTests.swift:14:18: error: compiling for iOS 14.3, but module 'StrayScanner' has a minimum deployment target of iOS 18.6: /Users/runner/work/3d_exporter/3d_exporter/build-sim/Build/Products/Debug-iphonesimulator/StrayScanner.swiftmodule/x86_64-apple-ios-simulator.swiftmodule
+** TEST FAILED **
+total 392
+drwxr-xr-x   4 runner  wheel     128 Dec 30 14:11 .
+drwxrwxrwt  16 root    wheel     512 Dec 30 14:11 ..
+drwxr-xr-x   4 runner  wheel     128 Dec 30 14:12 tests.xcresult
+-rw-r--r--   1 runner  wheel  186760 Dec 30 14:12 xcodebuild-test.log
