@@ -1,17 +1,26 @@
 //
 //  RecordSessionViewController.swift
-//  Stray Scanner
+//  Stray Scanner, modified as "3d_exporter"
 //
 //  Created by Kenneth Blomqvist on 11/28/20.
 //  Copyright © 2020 Stray Robots. All rights reserved.
+//
+//  3d_exporter: every press of the record button saves one capture instead of a video:
+//    Documents/captures/<id>.jpg        720x720 photo cut from ARFrame.capturedImage
+//    Documents/captures/<id>_depth.zip  depth bundle, format "dshp-depth-bundle" v1:
+//                                       raw Float32 sceneDepth in metres, confidence,
+//                                       intrinsics and poses for up to 7 frames before
+//                                       the photo frame, the photo frame and 7 after.
+//  The files are visible in the Files app under On My iPhone > 3d_exporter > captures.
 //
 
 import Foundation
 import UIKit
 import Metal
 import ARKit
-import CoreData
-import CoreMotion
+import ImageIO
+import CoreGraphics
+import simd
 
 let FpsDividers: [Int] = [1, 2, 4, 12, 60]
 let AvailableFpsSettings: [Int] = FpsDividers.map { Int(60 / $0) }
@@ -28,60 +37,523 @@ class MetalView : UIView {
     }
 }
 
+// BEGIN depth-bundle-core
+// Uses only Foundation, simd, ImageIO and CoreGraphics: the build workflow compiles and
+// tests this block on its own on macOS before building the app.
+
+struct DepthBundleError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct DepthBundleFrame {
+    var depth: Data            // Float32 metres, rows * cols, row-major, row padding removed
+    var confidence: Data?      // UInt8 0/1/2, rows * cols, or nil
+    var rows: Int
+    var cols: Int
+    var timestamp: Double
+    var intrinsics: [[Double]]     // rows of the 3x3 matrix, pixels of the captured image
+    var cameraToWorld: [[Double]]  // rows of ARCamera.transform, ARKit axes, unchanged
+    var trackingState: String
+}
+
+/// Photo = captured image rotated 90 degrees clockwise to portrait, centre-cropped to a square,
+/// resized to outSize. photoFromSource maps a source pixel centre to a photo pixel centre
+/// (pixel (0, 0) is the centre of the top-left pixel), as in the spec, section 5.3.
+struct PhotoGeometry {
+    let sourceRows: Int
+    let sourceCols: Int
+    let outSize: Int
+    let s: Double
+    let a: Double
+    let b: Double
+
+    init(sourceRows: Int, sourceCols: Int, outSize: Int) {
+        self.sourceRows = sourceRows
+        self.sourceCols = sourceCols
+        self.outSize = outSize
+        let h = Double(sourceRows), w = Double(sourceCols)
+        let crop = (w - h) / 2
+        s = Double(outSize) / h
+        a = s * (h - 1) + (s - 1) / 2
+        b = -s * crop + (s - 1) / 2
+    }
+
+    // x_photo = a - s * y_src, y_photo = s * x_src + b
+    var photoFromSource: [[Double]] { [[0, -s, a], [s, 0, b], [0, 0, 1]] }
+
+    @inline(__always) func sourcePoint(_ u: Double, _ v: Double) -> (x: Double, y: Double) {
+        ((v - b) / s, (a - u) / s)
+    }
+}
+
+/// Minimal zip writer, entries stored without compression (any zip reader accepts it).
+struct StoredZip {
+    private var body = Data()
+    private var central = Data()
+    private var entries: UInt16 = 0
+    private let dosTime: UInt16
+    private let dosDate: UInt16
+
+    init(date: Date = Date()) {
+        let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: date)
+        let year = min(max((c.year ?? 1980) - 1980, 0), 127)
+        dosDate = UInt16(year << 9 | (c.month ?? 1) << 5 | (c.day ?? 1))
+        dosTime = UInt16((c.hour ?? 0) << 11 | (c.minute ?? 0) << 5 | (c.second ?? 0) / 2)
+    }
+
+    private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }
+        return c
+    }
+
+    static func crc32(_ data: Data) -> UInt32 {
+        var c: UInt32 = 0xFFFFFFFF
+        data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            for byte in buf { c = crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8) }
+        }
+        return c ^ 0xFFFFFFFF
+    }
+
+    private static func le16(_ d: inout Data, _ v: UInt16) {
+        d.append(UInt8(v & 0xFF)); d.append(UInt8(v >> 8))
+    }
+
+    private static func le32(_ d: inout Data, _ v: UInt32) {
+        for shift in [0, 8, 16, 24] as [UInt32] { d.append(UInt8((v >> shift) & 0xFF)) }
+    }
+
+    mutating func add(_ name: String, _ data: Data) {
+        let nameBytes = Data(name.utf8)
+        let crc = StoredZip.crc32(data)
+        let size = UInt32(data.count)
+        let offset = UInt32(body.count)
+
+        var local = Data()
+        StoredZip.le32(&local, 0x04034b50)
+        StoredZip.le16(&local, 20)          // version needed
+        StoredZip.le16(&local, 0)           // flags
+        StoredZip.le16(&local, 0)           // method: stored
+        StoredZip.le16(&local, dosTime)
+        StoredZip.le16(&local, dosDate)
+        StoredZip.le32(&local, crc)
+        StoredZip.le32(&local, size)
+        StoredZip.le32(&local, size)
+        StoredZip.le16(&local, UInt16(nameBytes.count))
+        StoredZip.le16(&local, 0)           // extra length
+        local.append(nameBytes)
+        body.append(local)
+        body.append(data)
+
+        var entry = Data()
+        StoredZip.le32(&entry, 0x02014b50)
+        StoredZip.le16(&entry, 20)          // version made by
+        StoredZip.le16(&entry, 20)          // version needed
+        StoredZip.le16(&entry, 0)
+        StoredZip.le16(&entry, 0)
+        StoredZip.le16(&entry, dosTime)
+        StoredZip.le16(&entry, dosDate)
+        StoredZip.le32(&entry, crc)
+        StoredZip.le32(&entry, size)
+        StoredZip.le32(&entry, size)
+        StoredZip.le16(&entry, UInt16(nameBytes.count))
+        StoredZip.le16(&entry, 0)           // extra length
+        StoredZip.le16(&entry, 0)           // comment length
+        StoredZip.le16(&entry, 0)           // disk number
+        StoredZip.le16(&entry, 0)           // internal attributes
+        StoredZip.le32(&entry, 0)           // external attributes
+        StoredZip.le32(&entry, offset)
+        entry.append(nameBytes)
+        central.append(entry)
+        entries += 1
+    }
+
+    func finished() -> Data {
+        var out = body
+        out.append(central)
+        StoredZip.le32(&out, 0x06054b50)
+        StoredZip.le16(&out, 0)
+        StoredZip.le16(&out, 0)
+        StoredZip.le16(&out, entries)
+        StoredZip.le16(&out, entries)
+        StoredZip.le32(&out, UInt32(central.count))
+        StoredZip.le32(&out, UInt32(body.count))
+        StoredZip.le16(&out, 0)
+        return out
+    }
+}
+
+enum DepthBundleWriter {
+    /// Wraps packed row-major bytes in a NumPy .npy v1.0 container.
+    /// descr: "<f4" for Float32 depth, "|u1" for UInt8 confidence.
+    static func npy(_ body: Data, descr: String, rows: Int, cols: Int) -> Data {
+        var header = "{'descr': '\(descr)', 'fortran_order': False, 'shape': (\(rows), \(cols)), }"
+        let unpadded = 10 + header.utf8.count + 1
+        header += String(repeating: " ", count: (64 - unpadded % 64) % 64) + "\n"
+        var out = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 0x01, 0x00])
+        let len = UInt16(header.utf8.count)
+        out.append(contentsOf: [UInt8(len & 0xFF), UInt8(len >> 8)])
+        out.append(Data(header.utf8))
+        out.append(body)
+        return out
+    }
+
+    // simd matrices are column-major: m[column][row].
+    static func matrixRows(_ m: simd_float3x3) -> [[Double]] {
+        (0..<3).map { r in (0..<3).map { c in Double(m[c][r]) } }
+    }
+
+    static func matrixRows(_ m: simd_float4x4) -> [[Double]] {
+        (0..<4).map { r in (0..<4).map { c in Double(m[c][r]) } }
+    }
+
+    private static func allFinite(_ m: [[Double]]) -> Bool {
+        m.allSatisfy { $0.allSatisfy { $0.isFinite } }
+    }
+
+    // JSONSerialization raises an Objective-C exception on NaN, so non-finite values become null.
+    private static func number(_ v: Double) -> Any { v.isFinite ? v : NSNull() }
+
+    private static func matrixOrNull(_ m: [[Double]]) -> Any { allFinite(m) ? m : NSNull() }
+
+    /// Median depth and share of high-confidence pixels in the centre 50% of a frame.
+    static func centreStats(_ f: DepthBundleFrame) -> (distanceM: Double?, highConfidence: Double?) {
+        var depths: [Float] = []
+        var high = 0, total = 0
+        f.depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let d = raw.bindMemory(to: Float.self)
+            for y in stride(from: f.rows / 4, to: 3 * f.rows / 4, by: 2) {
+                for x in stride(from: f.cols / 4, to: 3 * f.cols / 4, by: 2) {
+                    let v = d[y * f.cols + x]
+                    if v.isFinite && v > 0 { depths.append(v) }
+                }
+            }
+        }
+        if let conf = f.confidence {
+            conf.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                for y in stride(from: f.rows / 4, to: 3 * f.rows / 4, by: 2) {
+                    for x in stride(from: f.cols / 4, to: 3 * f.cols / 4, by: 2) {
+                        total += 1
+                        if raw[y * f.cols + x] == 2 { high += 1 }
+                    }
+                }
+            }
+        }
+        depths.sort()
+        let median: Double? = depths.isEmpty ? nil : Double(depths[depths.count / 2])
+        let share: Double? = total == 0 ? nil : Double(high) / Double(total)
+        return (median, share)
+    }
+
+    /// Largest camera movement and rotation of any frame relative to the photo frame.
+    static func burstMotion(_ frames: [DepthBundleFrame], reference: Int) -> (translationMM: Double, rotationDeg: Double)? {
+        let ref = frames[reference].cameraToWorld
+        guard allFinite(ref) else { return nil }
+        var maxT = 0.0, maxR = 0.0
+        for f in frames {
+            let m = f.cameraToWorld
+            guard allFinite(m) else { return nil }
+            let dx = m[0][3] - ref[0][3], dy = m[1][3] - ref[1][3], dz = m[2][3] - ref[2][3]
+            maxT = max(maxT, (dx * dx + dy * dy + dz * dz).squareRoot() * 1000)
+            var trace = 0.0
+            for i in 0..<3 { for j in 0..<3 { trace += ref[i][j] * m[i][j] } }
+            let cosAngle = min(max((trace - 1) / 2, -1), 1)
+            maxR = max(maxR, acos(cosAngle) * 180 / Double.pi)
+        }
+        return (maxT, maxR)
+    }
+
+    static func makeMeta(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
+                         device: [String: Any], extra: [String: Any], created: Date) -> [String: Any] {
+        var framesMeta: [[String: Any]] = []
+        for (i, f) in frames.enumerated() {
+            let name = String(format: "%03d", i)
+            framesMeta.append([
+                "index": i,
+                "depth": "depth/\(name).npy",
+                "confidence": f.confidence == nil ? NSNull() as Any : "confidence/\(name).npy" as Any,
+                "timestamp": number(f.timestamp),
+                "intrinsics": f.intrinsics,
+                "camera_to_world": matrixOrNull(f.cameraToWorld),
+                "tracking_state": f.trackingState,
+            ])
+        }
+        let pf = frames[photoIndex]
+        let photo: [String: Any] = [
+            "size": [g.outSize, g.outSize],
+            "source": "capturedImage",
+            "source_image_size": [g.sourceRows, g.sourceCols],
+            "frame_index": photoIndex,
+            "timestamp": number(pf.timestamp),
+            "intrinsics": pf.intrinsics,
+            "camera_to_world": matrixOrNull(pf.cameraToWorld),
+            "photo_from_source": g.photoFromSource,
+            "exif_orientation": 1,
+        ]
+        var guidance: [String: Any] = [:]
+        let stats = centreStats(pf)
+        if let d = stats.distanceM { guidance["distance_m"] = d }
+        if let c = stats.highConfidence { guidance["high_confidence_share"] = c }
+        if let motion = burstMotion(frames, reference: photoIndex) {
+            guidance["burst_max_translation_mm"] = motion.translationMM
+            guidance["burst_max_rotation_deg"] = motion.rotationDeg
+        }
+        guidance["all_tracking_normal"] = frames.allSatisfy { $0.trackingState == "normal" }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var meta: [String: Any] = [
+            "format": "dshp-depth-bundle",
+            "version": 1,
+            "created_utc": iso.string(from: created),
+            "device": device,
+            "capture_api": "ARKit",
+            "depth_source": "sceneDepth",
+            "depth_units": "m",
+            "depth_quantization_m": 0,
+            "depth_size": [pf.rows, pf.cols],
+            "capture_image_size": [g.sourceRows, g.sourceCols],
+            "photo": photo,
+            "frames": framesMeta,
+            "guidance": guidance,
+        ]
+        for (k, v) in extra where meta[k] == nil { meta[k] = v }
+        return meta
+    }
+
+    /// The depth bundle zip: meta.json, depth/NNN.npy, confidence/NNN.npy.
+    static func makeBundle(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
+                           device: [String: Any], extra: [String: Any] = [:], created: Date = Date()) throws -> Data {
+        guard !frames.isEmpty, frames.indices.contains(photoIndex) else {
+            throw DepthBundleError("no frames to write")
+        }
+        let rows = frames[0].rows, cols = frames[0].cols
+        for f in frames {
+            guard f.rows == rows, f.cols == cols, f.depth.count == rows * cols * 4 else {
+                throw DepthBundleError("depth frames differ in size")
+            }
+            if let c = f.confidence, c.count != rows * cols {
+                throw DepthBundleError("confidence map size does not match depth")
+            }
+        }
+        let meta = makeMeta(frames: frames, photoIndex: photoIndex, geometry: g,
+                            device: device, extra: extra, created: created)
+        guard JSONSerialization.isValidJSONObject(meta) else { throw DepthBundleError("meta.json is not valid JSON") }
+        let json = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
+
+        var zip = StoredZip(date: created)
+        zip.add("meta.json", json)
+        for (i, f) in frames.enumerated() {
+            let name = String(format: "%03d", i)
+            zip.add("depth/\(name).npy", npy(f.depth, descr: "<f4", rows: rows, cols: cols))
+            if let c = f.confidence {
+                zip.add("confidence/\(name).npy", npy(c, descr: "|u1", rows: rows, cols: cols))
+            }
+        }
+        return zip.finished()
+    }
+
+    /// RGBA8 photo (outSize x outSize) from the bi-planar YCbCr captured image, sampled with the
+    /// inverse of photoFromSource so the pixels match the matrix written to meta.json.
+    static func renderPhoto(luma: Data, chroma: Data, chromaCols: Int, geometry g: PhotoGeometry,
+                            videoRange: Bool) -> Data {
+        let n = g.outSize, w = g.sourceCols, h = g.sourceRows
+        let chromaStride = chromaCols * 2
+        let chromaRows = max(chroma.count / max(chromaStride, 1), 1)
+        var out = Data(count: n * n * 4)
+        luma.withUnsafeBytes { (lp: UnsafeRawBufferPointer) in
+            chroma.withUnsafeBytes { (cp: UnsafeRawBufferPointer) in
+                out.withUnsafeMutableBytes { (op: UnsafeMutableRawBufferPointer) in
+                    // BT.601 full range, as in Apple's ARKit sample shader.
+                    func rgb(_ x: Int, _ y: Int) -> SIMD3<Float> {
+                        let xi = min(max(x, 0), w - 1), yi = min(max(y, 0), h - 1)
+                        var yy = Float(lp[yi * w + xi])
+                        let ci = min(yi / 2, chromaRows - 1) * chromaStride + min(xi / 2, chromaCols - 1) * 2
+                        var cb = Float(cp[ci]) - 128
+                        var cr = Float(cp[ci + 1]) - 128
+                        if videoRange {
+                            yy = (yy - 16) * (255.0 / 219.0)
+                            cb *= 255.0 / 224.0
+                            cr *= 255.0 / 224.0
+                        }
+                        return SIMD3<Float>(yy + 1.402 * cr,
+                                            yy - 0.344136 * cb - 0.714136 * cr,
+                                            yy + 1.772 * cb)
+                    }
+                    for v in 0..<n {
+                        for u in 0..<n {
+                            let p = g.sourcePoint(Double(u), Double(v))
+                            let x0 = Int(p.x.rounded(.down)), y0 = Int(p.y.rounded(.down))
+                            let fx = Float(p.x - Double(x0)), fy = Float(p.y - Double(y0))
+                            let top = rgb(x0, y0) * (1 - fx) + rgb(x0 + 1, y0) * fx
+                            let bottom = rgb(x0, y0 + 1) * (1 - fx) + rgb(x0 + 1, y0 + 1) * fx
+                            let c = top * (1 - fy) + bottom * fy
+                            let o = (v * n + u) * 4
+                            op[o] = UInt8(min(max(c.x.rounded(), 0), 255))
+                            op[o + 1] = UInt8(min(max(c.y.rounded(), 0), 255))
+                            op[o + 2] = UInt8(min(max(c.z.rounded(), 0), 255))
+                            op[o + 3] = 255
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// JPEG with upright pixels and EXIF orientation 1.
+    static func jpeg(rgba: Data, size n: Int, quality: Double = 0.95) -> Data? {
+        guard let provider = CGDataProvider(data: rgba as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: n * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        let props: [String: Any] = [
+            kCGImageDestinationLossyCompressionQuality as String: quality,
+            kCGImagePropertyOrientation as String: 1,
+        ]
+        CGImageDestinationAddImage(dest, image, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+}
+// END depth-bundle-core
+
+/// Tightly packed bytes of a CVPixelBuffer plane (or of a single-plane buffer), row padding removed.
+private func packedPlane(_ pb: CVPixelBuffer, plane: Int?, bytesPerPixel: Int) -> (data: Data, rows: Int, cols: Int)? {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let cols: Int, rows: Int, rowBytes: Int
+    let baseAddress: UnsafeMutableRawPointer?
+    if let p = plane {
+        cols = CVPixelBufferGetWidthOfPlane(pb, p)
+        rows = CVPixelBufferGetHeightOfPlane(pb, p)
+        rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, p)
+        baseAddress = CVPixelBufferGetBaseAddressOfPlane(pb, p)
+    } else {
+        cols = CVPixelBufferGetWidth(pb)
+        rows = CVPixelBufferGetHeight(pb)
+        rowBytes = CVPixelBufferGetBytesPerRow(pb)
+        baseAddress = CVPixelBufferGetBaseAddress(pb)
+    }
+    guard let base = baseAddress?.assumingMemoryBound(to: UInt8.self),
+          rows > 0, cols > 0, rowBytes >= cols * bytesPerPixel else { return nil }
+    var data = Data(capacity: rows * cols * bytesPerPixel)
+    for y in 0..<rows { data.append(base + y * rowBytes, count: cols * bytesPerPixel) }
+    return (data, rows, cols)
+}
+
+private func trackingString(_ state: ARCamera.TrackingState) -> String {
+    switch state {
+    case .normal:
+        return "normal"
+    case .notAvailable:
+        return "not_available"
+    case .limited(let reason):
+        switch reason {
+        case .initializing: return "limited:initializing"
+        case .excessiveMotion: return "limited:excessive_motion"
+        case .insufficientFeatures: return "limited:insufficient_features"
+        case .relocalizing: return "limited:relocalizing"
+        @unknown default: return "limited:other"
+        }
+    }
+}
+
+private struct PhotoPlanes {
+    let luma: Data
+    let chroma: Data
+    let chromaCols: Int
+    let rows: Int
+    let cols: Int
+    let videoRange: Bool
+}
+
+private struct PendingCapture {
+    var frames: [DepthBundleFrame]
+    let photoIndex: Int
+    let photo: PhotoPlanes
+    let created: Date
+    var remaining: Int
+}
+
 class RecordSessionViewController : UIViewController, ARSessionDelegate {
+    private let framesBefore = 7
+    private let framesAfter = 7
+    private let photoSize = 720
+
     private var unsupported: Bool = false
     private var arConfiguration: ARWorldTrackingConfiguration?
     private let session = ARSession()
-    private let motionManager = CMMotionManager()
     private var renderer: CameraRenderer?
-    private var updateLabelTimer: Timer?
-    private var startedRecording: Date?
-    private var dataContext: NSManagedObjectContext!
-    private var datasetEncoder: DatasetEncoder?
-    private let imuOperationQueue = OperationQueue()
     private var chosenFpsSetting: Int = 0
+
+    private var ring: [DepthBundleFrame] = []
+    private var shutterRequested = false
+    private var pending: PendingCapture?
+    private var busy = false            // from the shutter press until both files are written
+    private var buttonOn = false        // RecordButton's own pressed/idle state
+    private var frameCounter = 0
+    private var statusUntil = Date.distantPast
+    private var savedCount = 0
+    private let writeQueue = DispatchQueue(label: "3d_exporter.write", qos: .userInitiated)
+
     @IBOutlet private var rgbView: MetalView!
     @IBOutlet private var depthView: MetalView!
     @IBOutlet private var recordButton: RecordButton!
     @IBOutlet private var timeLabel: UILabel!
     @IBOutlet weak var fpsButton: UIButton!
     var dismissFunction: Optional<() -> Void> = Optional.none
-    
+
     func setDismissFunction(_ fn: Optional<() -> Void>) {
         self.dismissFunction = fn
     }
+
     override func viewWillAppear(_ animated: Bool) {
         self.chosenFpsSetting = UserDefaults.standard.integer(forKey: FpsUserDefaultsKey)
+        if chosenFpsSetting < 0 || chosenFpsSetting >= AvailableFpsSettings.count { chosenFpsSetting = 0 }
         updateFpsSetting()
     }
 
     override func viewDidLoad() {
-        guard let appDelegate = UIApplication.shared.delegate as? AppDelegate else { return }
-        self.dataContext = appDelegate.persistentContainer.newBackgroundContext()
         self.renderer = CameraRenderer(rgbLayer: rgbView.layer, depthLayer: depthView.layer)
 
         depthView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(viewTapped)))
         rgbView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(viewTapped)))
-        
+
         setViewProperties()
         session.delegate = self
 
-        recordButton.setCallback { (recording: Bool) in
-            self.toggleRecording(recording)
+        recordButton.setCallback { (pressed: Bool) in
+            self.shutterButtonChanged(pressed)
         }
         fpsButton.layer.masksToBounds = true
         fpsButton.layer.cornerRadius = 12.0
-        
-        imuOperationQueue.qualityOfService = .userInitiated
+        fpsButton.isHidden = true   // captures use every depth frame; the FPS setting does not apply
+
+        timeLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 16, weight: .medium)
+        timeLabel.numberOfLines = 2
+        timeLabel.adjustsFontSizeToFitWidth = true
+        timeLabel.minimumScaleFactor = 0.5
+        timeLabel.text = "Point at the target"
     }
 
     override func viewDidDisappear(_ animated: Bool) {
-        session.pause();
+        session.pause()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        updateLabelTimer?.invalidate()
-        datasetEncoder = nil
+        shutterRequested = false
+        pending = nil
+        ring.removeAll()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -95,140 +567,190 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             print("AR is not supported.")
             unsupported = true
         } else {
+            // Raw per-frame depth. Not smoothedSceneDepth, which is filtered over time.
             config.frameSemantics.insert(.sceneDepth)
             session.run(config)
         }
     }
-    
-    private func startRawIMU() {
-        if self.motionManager.isAccelerometerAvailable {
-            self.motionManager.accelerometerUpdateInterval = 1.0 / 1200.0 // Set update rate
-            self.motionManager.startAccelerometerUpdates(to: imuOperationQueue) { (data, error) in
-                guard let data = data else {
-                    if let error = error {
-                        print("Error retrieving accelerometer data: \(error.localizedDescription)")
-                    }
-                    return
-                }
-                self.datasetEncoder?.addRawAccelerometer(data: data)
-            }
-        } else {
-            print("Accelerometer not available on this device.")
-        }
 
-        if self.motionManager.isGyroAvailable {
-            self.motionManager.gyroUpdateInterval = 1.0 / 1200.0 // Set update rate
-            self.motionManager.startGyroUpdates(to: imuOperationQueue) { (data, error) in
-                guard let data = data else {
-                    if let error = error {
-                        print("Error retrieving gyroscope data: \(error.localizedDescription)")
-                    }
-                    return
-                }
-                self.datasetEncoder?.addRawGyroscope(data: data)
-            }
-        } else {
-            print("Gyroscope not available on this device.")
-        }
-    }
+    // MARK: - Capture
 
-    private func stopRawIMU() {
-        if self.motionManager.isAccelerometerActive {
-            self.motionManager.stopAccelerometerUpdates()
-            print("Stopped accelerometer updates.")
-        }
-        if self.motionManager.isGyroActive {
-            self.motionManager.stopGyroUpdates()
-            print("Stopped gyroscope updates.")
-        }
-    }
-    
-    private func toggleRecording(_ recording: Bool) {
+    private func shutterButtonChanged(_ pressed: Bool) {
+        buttonOn = pressed
+        guard pressed else { return }
         if unsupported {
             showUnsupportedAlert()
             return
         }
-        if recording && self.startedRecording == nil {
-            startRecording()
-        } else if self.startedRecording != nil && !recording {
-            stopRecording()
-        } else {
-            print("This should not happen. We are either not recording and want to stop, or we are recording and want to start.")
+        guard !busy else { return }
+        busy = true
+        shutterRequested = true
+        showStatus("Hold still...", seconds: 10)
+    }
+
+    private func copyDepthFrame(_ frame: ARFrame) -> DepthBundleFrame? {
+        guard let sd = frame.sceneDepth,
+              CVPixelBufferGetPixelFormatType(sd.depthMap) == kCVPixelFormatType_DepthFloat32,
+              let depth = packedPlane(sd.depthMap, plane: nil, bytesPerPixel: 4) else { return nil }
+        var confidence: Data? = nil
+        if let cm = sd.confidenceMap,
+           CVPixelBufferGetPixelFormatType(cm) == kCVPixelFormatType_OneComponent8,
+           let c = packedPlane(cm, plane: nil, bytesPerPixel: 1),
+           c.rows == depth.rows, c.cols == depth.cols {
+            confidence = c.data
+        }
+        return DepthBundleFrame(depth: depth.data, confidence: confidence,
+                                rows: depth.rows, cols: depth.cols,
+                                timestamp: frame.timestamp,
+                                intrinsics: DepthBundleWriter.matrixRows(frame.camera.intrinsics),
+                                cameraToWorld: DepthBundleWriter.matrixRows(frame.camera.transform),
+                                trackingState: trackingString(frame.camera.trackingState))
+    }
+
+    private func copyPhotoPlanes(_ frame: ARFrame) -> PhotoPlanes? {
+        let pb = frame.capturedImage
+        let format = CVPixelBufferGetPixelFormatType(pb)
+        let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        guard videoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+              CVPixelBufferGetPlaneCount(pb) == 2,
+              let y = packedPlane(pb, plane: 0, bytesPerPixel: 1),
+              let c = packedPlane(pb, plane: 1, bytesPerPixel: 2),
+              y.cols >= y.rows else { return nil }
+        return PhotoPlanes(luma: y.data, chroma: c.data, chromaCols: c.cols,
+                           rows: y.rows, cols: y.cols, videoRange: videoRange)
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        self.renderer!.render(frame: frame)
+        // Copy now: holding on to ARFrames stalls the session.
+        guard let depthFrame = copyDepthFrame(frame) else { return }
+        frameCounter += 1
+
+        if var capture = pending {
+            capture.frames.append(depthFrame)
+            capture.remaining -= 1
+            if capture.remaining <= 0 {
+                pending = nil
+                finishCapture(capture)
+            } else {
+                pending = capture
+            }
+        } else if shutterRequested {
+            shutterRequested = false
+            if let photo = copyPhotoPlanes(frame) {
+                var frames = ring
+                frames.append(depthFrame)
+                pending = PendingCapture(frames: frames, photoIndex: ring.count, photo: photo,
+                                         created: Date(), remaining: framesAfter)
+            } else {
+                captureWritten(.failure(DepthBundleError("unsupported camera image format")))
+            }
+        }
+
+        ring.append(depthFrame)
+        if ring.count > framesBefore { ring.removeFirst(ring.count - framesBefore) }
+
+        if frameCounter % 15 == 0 && !busy && Date() >= statusUntil {
+            updateGuidance(depthFrame)
         }
     }
 
-    private func startRecording() {
-        self.startedRecording = Date()
-        updateTime()
-        updateLabelTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-            self.updateTime()
+    private func finishCapture(_ capture: PendingCapture) {
+        let geometry = PhotoGeometry(sourceRows: capture.photo.rows, sourceCols: capture.photo.cols,
+                                     outSize: photoSize)
+        let device = deviceInfo()
+        showStatus("Saving...", seconds: 10)
+        writeQueue.async {
+            let result: Result<String, Error>
+            do {
+                result = .success(try RecordSessionViewController.writeCapture(capture, geometry: geometry, device: device))
+            } catch {
+                result = .failure(error)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.captureWritten(result)
+            }
         }
-        datasetEncoder = DatasetEncoder(arConfiguration: arConfiguration!, fpsDivider: FpsDividers[chosenFpsSetting])
-        startRawIMU()
     }
 
-    private func stopRecording() {
-        guard let started = self.startedRecording else {
-            print("Hasn't started recording. Something is wrong.")
+    private static func writeCapture(_ capture: PendingCapture, geometry g: PhotoGeometry,
+                                     device: [String: Any]) throws -> String {
+        let fm = FileManager.default
+        let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let dir = docs.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
+        let id = "cap_" + formatter.string(from: capture.created)
+
+        let rgba = DepthBundleWriter.renderPhoto(luma: capture.photo.luma, chroma: capture.photo.chroma,
+                                                 chromaCols: capture.photo.chromaCols, geometry: g,
+                                                 videoRange: capture.photo.videoRange)
+        guard let jpeg = DepthBundleWriter.jpeg(rgba: rgba, size: g.outSize) else {
+            throw DepthBundleError("could not encode the photo")
+        }
+        let zip = try DepthBundleWriter.makeBundle(frames: capture.frames, photoIndex: capture.photoIndex,
+                                                   geometry: g, device: device,
+                                                   extra: ["photo_file": "\(id).jpg"],
+                                                   created: capture.created)
+        try jpeg.write(to: dir.appendingPathComponent("\(id).jpg"), options: .atomic)
+        try zip.write(to: dir.appendingPathComponent("\(id)_depth.zip"), options: .atomic)
+        return "\(id) (\(capture.frames.count) frames)"
+    }
+
+    private func captureWritten(_ result: Result<String, Error>) {
+        busy = false
+        switch result {
+        case .success(let name):
+            savedCount += 1
+            showStatus("Saved #\(savedCount)\n\(name)", seconds: 3)
+        case .failure(let error):
+            showStatus("Save failed:\n\(error.localizedDescription)", seconds: 8)
+        }
+        if buttonOn {
+            recordButton.buttonPressed()   // back to idle; its callback reports false
+        }
+    }
+
+    private func deviceInfo() -> [String: Any] {
+        var u = utsname()
+        uname(&u)
+        let machine = withUnsafeBytes(of: u.machine) { raw in
+            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return [
+            "model_identifier": machine,
+            "ios_version": UIDevice.current.systemVersion,
+            "app_version": "\(short) (\(build))",
+            "app_name": "3d_exporter",
+        ]
+    }
+
+    // MARK: - On-screen status
+
+    private func showStatus(_ text: String, seconds: Double) {
+        statusUntil = Date().addingTimeInterval(seconds)
+        timeLabel.text = text
+    }
+
+    private func updateGuidance(_ frame: DepthBundleFrame) {
+        let stats = DepthBundleWriter.centreStats(frame)
+        guard let distance = stats.distanceM else {
+            timeLabel.text = "No depth"
             return
         }
-        startedRecording = nil
-        updateLabelTimer?.invalidate()
-        updateLabelTimer = nil
-        // Stop IMU updates
-        stopRawIMU()
-        datasetEncoder?.wrapUp()
-        if let encoder = datasetEncoder {
-            switch encoder.status {
-                case .allGood:
-                    saveRecording(started, encoder)
-                case .videoEncodingError:
-                    showError()
-                case .directoryCreationError:
-                    showError()
-            }
-        } else {
-            print("No dataset encoder. Something is wrong.")
-        }
-        self.dismissFunction?()
-    }
-
-    private func saveRecording(_ started: Date, _ encoder: DatasetEncoder) {
-        let sessionCount = countSessions()
-        
-        let duration = Date().timeIntervalSince(started)
-        let entity = NSEntityDescription.entity(forEntityName: "Recording", in: self.dataContext)!
-        let recording: Recording = Recording(entity: entity, insertInto: self.dataContext)
-        recording.setValue(datasetEncoder!.id, forKey: "id")
-        recording.setValue(duration, forKey: "duration")
-        recording.setValue(started, forKey: "createdAt")
-        recording.setValue("Recording \(sessionCount)", forKey: "name")
-        recording.setValue(datasetEncoder!.rgbFilePath.relativeString, forKey: "rgbFilePath")
-        recording.setValue(datasetEncoder!.depthFilePath.relativeString, forKey: "depthFilePath")
-        do {
-            try self.dataContext.save()
-        } catch let error as NSError {
-            print("Could not save recording. \(error), \(error.userInfo)")
-        }
-    }
-
-    private func showError() {
-        let controller = UIAlertController(title: "Error",
-            message: "Something went wrong when encoding video. This should not have happened. You might want to file a bug report.",
-            preferredStyle: .alert)
-        controller.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: "Default Action"), style: .default, handler: { _ in
-            self.dismiss(animated: true, completion: nil)
-        }))
-        self.present(controller, animated: true, completion: nil)
-    }
-
-    private func updateTime() {
-        guard let started = self.startedRecording else { return }
-        let seconds = Date().timeIntervalSince(started)
-        let minutes: Int = Int(floor(seconds / 60).truncatingRemainder(dividingBy: 60))
-        let hours: Int = Int(floor(seconds / 3600))
-        let roundSeconds: Int = Int(floor(seconds.truncatingRemainder(dividingBy: 60)))
-        self.timeLabel.text = String(format: "%02d:%02d:%02d", hours, minutes, roundSeconds)
+        var line = String(format: "%.1f cm", distance * 100)
+        if let high = stats.highConfidence { line += String(format: "  conf %.0f%%", high * 100) }
+        let hint: String
+        if distance < 0.18 { hint = "move back" }
+        else if distance > 0.35 { hint = "move closer" }
+        else { hint = "ready" }
+        timeLabel.text = line + "\n" + hint
     }
 
     @objc func viewTapped() {
@@ -243,51 +765,28 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                 rgbView.isHidden = true
         }
     }
-    
+
     @IBAction func fpsButtonTapped() {
         chosenFpsSetting = (chosenFpsSetting + 1) % AvailableFpsSettings.count
         updateFpsSetting()
         UserDefaults.standard.set(chosenFpsSetting, forKey: FpsUserDefaultsKey)
     }
 
-    func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        self.renderer!.render(frame: frame)
-        if startedRecording != nil {
-            if let encoder = datasetEncoder {
-                encoder.add(frame: frame)
-            } else {
-                print("There is no video encoder. That can't be good.")
-            }
-        }
-    }
-
     private func setViewProperties() {
         self.view.backgroundColor = UIColor(named: "BackgroundColor")
     }
-    
+
     private func updateFpsSetting() {
         let fps = AvailableFpsSettings[chosenFpsSetting]
         let buttonLabel: String = "\(fps) fps"
         fpsButton.setTitle(buttonLabel, for: UIControl.State.normal)
     }
-    
+
     private func showUnsupportedAlert() {
         let alert = UIAlertController(title: "Unsupported device", message: "This device doesn't seem to have the required level of ARKit support.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default, handler: { _ in
             self.dismissFunction?()
         }))
         self.present(alert, animated: true)
-    }
-    
-    private func countSessions() -> Int {
-        guard let appDelegate = UIApplication.shared.delegate as? AppDelegate else { return 0 }
-        let request = NSFetchRequest<NSManagedObject>(entityName: "Recording")
-        do {
-            let fetched: [NSManagedObject] = try appDelegate.persistentContainer.viewContext.fetch(request)
-            return fetched.count
-        } catch let error {
-            print("Could not fetch sessions for counting. \(error.localizedDescription)")
-        }
-        return 0
     }
 }
