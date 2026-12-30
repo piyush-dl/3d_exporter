@@ -5,38 +5,13 @@
  "started": "2026-12-30T14:03:54Z",
  "ends_by": "2026-12-30T19:33:53Z",
  "idle_minutes": 45.0,
- "runs": 1,
- "state": "idle",
- "sha": "ade4931a297f91dd75204f9037040da5481427f4",
- "updated": "2026-12-30T14:05:43Z",
- "subject": "Add Mac session workflow: hold one runner, rebuild on every push",
- "dir": "runs/001_ade4931",
- "ok": false,
- "steps": [
-  {
-   "name": "App icons (Git LFS, or plain placeholders if LFS is unavailable)",
-   "exit": 0,
-   "seconds": 1.4,
-   "log": "01_app_icons_git_lfs_or_plain_placeholders_.log"
-  },
-  {
-   "name": "Check the 3d_exporter controller is in the source",
-   "exit": 0,
-   "seconds": 0.0,
-   "log": "02_check_the_3d_exporter_controller_is_in_t.log"
-  },
-  {
-   "name": "Select the newest released Xcode",
-   "exit": 0,
-   "seconds": 5.5,
-   "log": "03_select_the_newest_released_xcode.log"
-  },
-  {
-   "name": "Test the bundle writer on the Mac (format, photo mapping, zip)",
-   "exit": 1,
-   "seconds": 77.2,
-   "log": "04_test_the_bundle_writer_on_the_mac_format.log"
-  }
- ],
+ "runs": 2,
+ "state": "running",
+ "sha": "e1d5b3d2d1658666d8972503904ead3c88a1c794",
+ "updated": "2026-12-30T14:06:57Z",
+ "subject": "Zip writer: split DOS date/time expression (type-checker timeout on Intel Mac)",
+ "dir": "runs/002_e1d5b3d",
+ "ok": null,
+ "steps": null,
  "seconds": 84.2
 }
