@@ -48,6 +48,8 @@ jobs:
           XCODE=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
+          # Xcode 26 ships the Metal shader compiler as a separate component; some runner images lack it.
+          xcrun -f metal >/dev/null 2>&1 && xcrun metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
       - name: Test the bundle writer on the Mac (format, photo mapping, zip)
         run: |
