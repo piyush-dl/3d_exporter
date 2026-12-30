@@ -52,12 +52,13 @@ jobs:
       - name: Test the bundle writer on the Mac (format, photo mapping, zip)
         run: |
           mkdir -p /tmp/dbx
-          { printf 'import Foundation\nimport simd\nimport ImageIO\nimport CoreGraphics\n'
+          { printf 'import Foundation\nimport simd\nimport CoreVideo\nimport ImageIO\nimport CoreGraphics\n'
             sed -n '/BEGIN depth-bundle-core/,/END depth-bundle-core/p' StrayScanner/Controllers/RecordSessionViewController.swift
           } > /tmp/dbx/core.swift
           cat > /tmp/dbx/main.swift <<'SWIFT'
           import Foundation
           import simd
+          import CoreVideo
 
           var failures = 0
           func check(_ ok: Bool, _ what: String) {
@@ -135,6 +136,97 @@ jobs:
           badFrames[2].rows = 100
           check((try? DepthBundleWriter.makeBundle(frames: badFrames, photoIndex: 1, geometry: g, device: [:])) == nil,
                 "frames of different sizes are refused")
+
+          // Pixel buffers with row padding (as ARKit's can have) are packed without it.
+          func makeBuffer(_ w: Int, _ h: Int, _ format: OSType) -> CVPixelBuffer? {
+              var pb: CVPixelBuffer?
+              let attrs = [kCVPixelBufferBytesPerRowAlignmentKey as String: 256] as CFDictionary
+              let status = CVPixelBufferCreate(kCFAllocatorDefault, w, h, format, attrs, &pb)
+              return status == kCVReturnSuccess ? pb : nil
+          }
+          if let dpb = makeBuffer(250, 192, kCVPixelFormatType_DepthFloat32) {
+              CVPixelBufferLockBaseAddress(dpb, [])
+              let rowBytes = CVPixelBufferGetBytesPerRow(dpb)
+              let base = CVPixelBufferGetBaseAddress(dpb)!
+              for y in 0..<192 {
+                  let row = (base + y * rowBytes).assumingMemoryBound(to: Float.self)
+                  for x in 0..<250 { row[x] = Float(y * 1000 + x) }
+              }
+              CVPixelBufferUnlockBaseAddress(dpb, [])
+              print("depth buffer: \(rowBytes) bytes per row for \(250 * 4) bytes of pixels")
+              if let p = packPixelBuffer(dpb, plane: nil, bytesPerPixel: 4) {
+                  let v = p.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                  check(rowBytes > 1000 && p.rows == 192 && p.cols == 250 && v.count == 48000 &&
+                        v[0] == 0 && v[249] == 249 && v[250] == 1000 && v[47999] == 191249,
+                        "padded Float32 depth buffer packed row by row")
+              } else { check(false, "packPixelBuffer(depth)") }
+          } else { check(false, "could not create a DepthFloat32 pixel buffer") }
+          if let ipb = makeBuffer(1000, 720, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+              CVPixelBufferLockBaseAddress(ipb, [])
+              let r0 = CVPixelBufferGetBytesPerRowOfPlane(ipb, 0), r1 = CVPixelBufferGetBytesPerRowOfPlane(ipb, 1)
+              let b0 = CVPixelBufferGetBaseAddressOfPlane(ipb, 0)!.assumingMemoryBound(to: UInt8.self)
+              let b1 = CVPixelBufferGetBaseAddressOfPlane(ipb, 1)!.assumingMemoryBound(to: UInt8.self)
+              for y in 0..<720 { for x in 0..<1000 { b0[y * r0 + x] = UInt8((x + 3 * y) % 251) } }
+              for y in 0..<360 { for x in 0..<1000 { b1[y * r1 + x] = UInt8((7 * x + y) % 253) } }
+              CVPixelBufferUnlockBaseAddress(ipb, [])
+              print("image planes: \(r0) and \(r1) bytes per row for 1000 bytes of pixels")
+              if let y = packPixelBuffer(ipb, plane: 0, bytesPerPixel: 1), let c = packPixelBuffer(ipb, plane: 1, bytesPerPixel: 2) {
+                  check(y.cols == 1000 && y.rows == 720 && c.cols == 500 && c.rows == 360 &&
+                        y.data.count == 720000 && c.data.count == 360000 &&
+                        y.data[719 * 1000 + 999] == UInt8((999 + 3 * 719) % 251) &&
+                        c.data[359 * 1000 + 999] == UInt8((7 * 999 + 359) % 253),
+                        "bi-planar YCbCr image packed plane by plane")
+              } else { check(false, "packPixelBuffer(image planes)") }
+          } else { check(false, "could not create a 420f pixel buffer") }
+
+          // Shutter sequencing: 7 frames before, the photo frame, 7 after.
+          func tiny(_ i: Int) -> DepthBundleFrame {
+              DepthBundleFrame(depth: Data(count: 4), confidence: nil, rows: 1, cols: 1, timestamp: Double(i),
+                               intrinsics: kr, cameraToWorld: kr, trackingState: "normal")
+          }
+          var seq = CaptureSequencer<Int>(framesBefore: 7, framesAfter: 7)
+          var finished: [(stamps: [Double], photoIndex: Int, photo: Int)] = []
+          var photoCalls = 0
+          for i in 0..<60 {
+              if i == 3 { check(seq.requestShutter() && !seq.requestShutter(), "second shutter during a capture refused") }
+              if i == 30 { _ = seq.requestShutter() }
+              if i == 50 { _ = seq.requestShutter() }
+              let ev = seq.add(tiny(i), photo: { () -> Int? in photoCalls += 1; return i == 50 ? nil : i })
+              if case .finished(let fr, let pi, let ph) = ev { finished.append((fr.map { $0.timestamp }, pi, ph)) }
+              if case .photoUnavailable = ev { check(i == 50, "photo unavailable reported at frame \(i)") }
+          }
+          check(finished.count == 2 && photoCalls == 3, "two captures finished, photo asked once per shutter (\(finished.count), \(photoCalls))")
+          if finished.count == 2 {
+              check(finished[0].stamps == (0...10).map { Double($0) } && finished[0].photoIndex == 3 && finished[0].photo == 3,
+                    "early shutter: 3 frames before, photo frame 3, 7 after")
+              check(finished[1].stamps == (23...37).map { Double($0) } && finished[1].photoIndex == 7 && finished[1].photo == 30,
+                    "full burst: frames 23 to 37, photo frame 30 at index 7")
+          }
+          check(!seq.isCapturing, "sequencer idle after an unavailable photo")
+
+          // Synthetic wound scene through the same path as the app, for the pipeline check.
+          let syn = SyntheticCapture()
+          var synSeq = CaptureSequencer<CapturedImagePlanes>(framesBefore: 7, framesAfter: 7)
+          var synResult: (frames: [DepthBundleFrame], photoIndex: Int, photo: CapturedImagePlanes)?
+          for i in 0..<30 {
+              if i == 10 { _ = synSeq.requestShutter() }
+              if case .finished(let fr, let pi, let ph) = synSeq.add(syn.depthFrame(i), photo: { syn.imagePlanes() }) {
+                  synResult = (fr, pi, ph)
+              }
+          }
+          if let r = synResult {
+              let sg = PhotoGeometry(sourceRows: r.photo.rows, sourceCols: r.photo.cols, outSize: 720)
+              let synRGBA = DepthBundleWriter.renderPhoto(luma: r.photo.luma, chroma: r.photo.chroma, chromaCols: r.photo.chromaCols,
+                                                     geometry: sg, videoRange: r.photo.videoRange)
+              do {
+                  let zip = try DepthBundleWriter.makeBundle(frames: r.frames, photoIndex: r.photoIndex, geometry: sg,
+                                                             device: ["model_identifier": "ci-synthetic"],
+                                                             extra: ["photo_file": "synthetic.jpg"])
+                  try zip.write(to: URL(fileURLWithPath: CommandLine.arguments[3]))
+                  try DepthBundleWriter.jpeg(rgba: synRGBA, size: 720)!.write(to: URL(fileURLWithPath: CommandLine.arguments[4]))
+                  check(r.frames.count == 15 && r.photoIndex == 7, "synthetic wound capture written (\(zip.count) bytes)")
+              } catch { check(false, "synthetic capture: \(error)") }
+          } else { check(false, "synthetic capture did not finish") }
           exit(failures == 0 ? 0 : 1)
           SWIFT
           cat > /tmp/dbx/check.py <<'PY'
@@ -183,7 +275,7 @@ jobs:
           print("bundle and photo OK:", sorted(z.namelist()))
           PY
           swiftc -O /tmp/dbx/core.swift /tmp/dbx/main.swift -o /tmp/dbx/test
-          /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg
+          /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic.jpg
           python3 -m venv /tmp/dbx/venv
           /tmp/dbx/venv/bin/pip install -q numpy pillow
           /tmp/dbx/venv/bin/python /tmp/dbx/check.py /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg
@@ -209,3 +301,34 @@ jobs:
         with:
           name: 3d_exporter-ipa
           path: 3d_exporter.ipa
+
+      - name: Simulator test (capture screen, unsupported-device path, synthetic capture)
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          phones = [(rt, d) for rt, ds in devices.items() if "iOS" in rt for d in ds if d["name"].startswith("iPhone")]
+          phones.sort(key=lambda t: (t[0], "Pro" in t[1]["name"]))
+          rt, d = phones[-1]
+          print(rt, d["name"], file=sys.stderr)
+          print(d["udid"])')
+          mkdir -p /tmp/simout
+          set +e
+          TEST_RUNNER_SIMSHOT_DIR=/tmp/simout xcodebuild test -workspace StrayScanner.xcworkspace -scheme StrayScanner \
+            -destination "id=$UDID" -derivedDataPath build-sim -resultBundlePath /tmp/simout/tests.xcresult \
+            CODE_SIGNING_ALLOWED=NO > /tmp/simout/xcodebuild-test.log 2>&1
+          status=$?
+          grep -E "error:|Test Case|Executed|XCTAssert|TEST (SUCCEEDED|FAILED)|\*\* " /tmp/simout/xcodebuild-test.log | tail -60
+          ls -la /tmp/simout
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-output
+          path: |
+            /tmp/dbx/synthetic_depth.zip
+            /tmp/dbx/synthetic.jpg
+            /tmp/simout/*.png
+            /tmp/simout/simulator_*
+            /tmp/simout/xcodebuild-test.log
