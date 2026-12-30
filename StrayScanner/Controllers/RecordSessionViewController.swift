@@ -99,9 +99,14 @@ struct StoredZip {
 
     init(date: Date = Date()) {
         let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: date)
-        let year = min(max((c.year ?? 1980) - 1980, 0), 127)
-        dosDate = UInt16(year << 9 | (c.month ?? 1) << 5 | (c.day ?? 1))
-        dosTime = UInt16((c.hour ?? 0) << 11 | (c.minute ?? 0) << 5 | (c.second ?? 0) / 2)
+        // Split into typed steps: the one-line form times out the type checker on slower Macs.
+        let year: Int = min(max((c.year ?? 1980) - 1980, 0), 127)
+        let month: Int = c.month ?? 1, day: Int = c.day ?? 1
+        let hour: Int = c.hour ?? 0, minute: Int = c.minute ?? 0, second: Int = c.second ?? 0
+        let datePart: Int = (year << 9) | (month << 5) | day
+        let timePart: Int = (hour << 11) | (minute << 5) | (second / 2)
+        dosDate = UInt16(datePart)
+        dosTime = UInt16(timePart)
     }
 
     private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
