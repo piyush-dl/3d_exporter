@@ -318,7 +318,7 @@ jobs:
           set +e
           TEST_RUNNER_SIMSHOT_DIR=/tmp/simout xcodebuild test -workspace StrayScanner.xcworkspace -scheme StrayScanner \
             -destination "id=$UDID" -derivedDataPath build-sim -resultBundlePath /tmp/simout/tests.xcresult \
-            CODE_SIGNING_ALLOWED=NO > /tmp/simout/xcodebuild-test.log 2>&1
+            CODE_SIGNING_ALLOWED=NO IPHONEOS_DEPLOYMENT_TARGET=18.6 > /tmp/simout/xcodebuild-test.log 2>&1
           status=$?
           grep -E "error:|Test Case|Executed|XCTAssert|TEST (SUCCEEDED|FAILED)|\*\* " /tmp/simout/xcodebuild-test.log | tail -60
           ls -la /tmp/simout
