@@ -5,44 +5,13 @@
  "started": "2026-12-30T14:03:54Z",
  "ends_by": "2026-12-30T19:33:53Z",
  "idle_minutes": 45.0,
- "runs": 2,
- "state": "idle",
- "sha": "e1d5b3d2d1658666d8972503904ead3c88a1c794",
- "updated": "2026-12-30T14:08:15Z",
- "subject": "Zip writer: split DOS date/time expression (type-checker timeout on Intel Mac)",
- "dir": "runs/002_e1d5b3d",
- "ok": false,
- "steps": [
-  {
-   "name": "App icons (Git LFS, or plain placeholders if LFS is unavailable)",
-   "exit": 0,
-   "seconds": 0.7,
-   "log": "01_app_icons_git_lfs_or_plain_placeholders_.log"
-  },
-  {
-   "name": "Check the 3d_exporter controller is in the source",
-   "exit": 0,
-   "seconds": 0.0,
-   "log": "02_check_the_3d_exporter_controller_is_in_t.log"
-  },
-  {
-   "name": "Select the newest released Xcode",
-   "exit": 0,
-   "seconds": 0.4,
-   "log": "03_select_the_newest_released_xcode.log"
-  },
-  {
-   "name": "Test the bundle writer on the Mac (format, photo mapping, zip)",
-   "exit": 0,
-   "seconds": 46.7,
-   "log": "04_test_the_bundle_writer_on_the_mac_format.log"
-  },
-  {
-   "name": "Build (unsigned)",
-   "exit": 65,
-   "seconds": 28.2,
-   "log": "05_build_unsigned.log"
-  }
- ],
+ "runs": 3,
+ "state": "running",
+ "sha": "fadaa38641bd12cb9056cf6624710769c8b6203e",
+ "updated": "2026-12-30T14:09:28Z",
+ "subject": "Workflow: download the Metal toolchain when the Xcode image lacks it",
+ "dir": "runs/003_fadaa38",
+ "ok": null,
+ "steps": null,
  "seconds": 76.0
 }
