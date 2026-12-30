@@ -5,8 +5,12 @@
  "started": "2026-12-30T14:03:54Z",
  "ends_by": "2026-12-30T19:33:53Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-30T14:03:54Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "ade4931a297f91dd75204f9037040da5481427f4",
+ "updated": "2026-12-30T14:04:17Z",
+ "subject": "Add Mac session workflow: hold one runner, rebuild on every push",
+ "dir": "runs/001_ade4931",
+ "ok": null,
+ "steps": null
 }
