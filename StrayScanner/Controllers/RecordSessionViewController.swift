@@ -18,6 +18,7 @@ import Foundation
 import UIKit
 import Metal
 import ARKit
+import CoreVideo
 import ImageIO
 import CoreGraphics
 import simd
@@ -38,7 +39,7 @@ class MetalView : UIView {
 }
 
 // BEGIN depth-bundle-core
-// Uses only Foundation, simd, ImageIO and CoreGraphics: the build workflow compiles and
+// Uses only Foundation, simd, CoreVideo, ImageIO and CoreGraphics: the build workflow compiles and
 // tests this block on its own on macOS before building the app.
 
 struct DepthBundleError: LocalizedError {
@@ -425,10 +426,19 @@ enum DepthBundleWriter {
         return out as Data
     }
 }
-// END depth-bundle-core
+
+/// The captured image's two YCbCr planes, copied out of the ARFrame (row padding removed).
+struct CapturedImagePlanes {
+    let luma: Data          // cols x rows, 1 byte per pixel
+    let chroma: Data        // chromaCols x chromaRows, 2 bytes (Cb, Cr) per pixel
+    let chromaCols: Int
+    let rows: Int
+    let cols: Int
+    let videoRange: Bool
+}
 
 /// Tightly packed bytes of a CVPixelBuffer plane (or of a single-plane buffer), row padding removed.
-private func packedPlane(_ pb: CVPixelBuffer, plane: Int?, bytesPerPixel: Int) -> (data: Data, rows: Int, cols: Int)? {
+func packPixelBuffer(_ pb: CVPixelBuffer, plane: Int?, bytesPerPixel: Int) -> (data: Data, rows: Int, cols: Int)? {
     CVPixelBufferLockBaseAddress(pb, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
     let cols: Int, rows: Int, rowBytes: Int
@@ -451,6 +461,133 @@ private func packedPlane(_ pb: CVPixelBuffer, plane: Int?, bytesPerPixel: Int) -
     return (data, rows, cols)
 }
 
+/// Keeps the last `framesBefore` depth frames; after a shutter request, the next frame becomes
+/// the photo frame and `framesAfter` more frames are collected.
+struct CaptureSequencer<Photo> {
+    enum Event {
+        case none
+        case finished(frames: [DepthBundleFrame], photoIndex: Int, photo: Photo)
+        case photoUnavailable
+    }
+
+    let framesBefore: Int
+    let framesAfter: Int
+    private(set) var ring: [DepthBundleFrame] = []
+    private var shutterRequested = false
+    private var pending: (frames: [DepthBundleFrame], photoIndex: Int, photo: Photo, remaining: Int)?
+
+    init(framesBefore: Int, framesAfter: Int) {
+        self.framesBefore = framesBefore
+        self.framesAfter = framesAfter
+    }
+
+    var isCapturing: Bool { shutterRequested || pending != nil }
+
+    /// False while a capture is already under way.
+    mutating func requestShutter() -> Bool {
+        guard !isCapturing else { return false }
+        shutterRequested = true
+        return true
+    }
+
+    mutating func reset() {
+        shutterRequested = false
+        pending = nil
+        ring.removeAll()
+    }
+
+    /// `photo` is only called for the photo frame.
+    mutating func add(_ frame: DepthBundleFrame, photo: () -> Photo?) -> Event {
+        var event = Event.none
+        if var p = pending {
+            p.frames.append(frame)
+            p.remaining -= 1
+            if p.remaining <= 0 {
+                pending = nil
+                event = .finished(frames: p.frames, photoIndex: p.photoIndex, photo: p.photo)
+            } else {
+                pending = p
+            }
+        } else if shutterRequested {
+            shutterRequested = false
+            if let image = photo() {
+                let frames = ring + [frame]
+                if framesAfter <= 0 {
+                    event = .finished(frames: frames, photoIndex: ring.count, photo: image)
+                } else {
+                    pending = (frames, ring.count, image, framesAfter)
+                }
+            } else {
+                event = .photoUnavailable
+            }
+        }
+        ring.append(frame)
+        if ring.count > framesBefore { ring.removeFirst(ring.count - framesBefore) }
+        return event
+    }
+}
+
+/// A made-up capture for the build workflow's tests (CI Macs and the Simulator have no LiDAR);
+/// the app never uses it. A flat surface faces the camera at `distance`, with a flat-bottomed
+/// circular recess (the "wound") `recessDepth` deeper, centred (offsetX, offsetY) metres from the
+/// optical axis (image x right, y down). The recess is dark in the camera image.
+struct SyntheticCapture {
+    var imageCols = 1920, imageRows = 1440, depthCols = 256, depthRows = 192
+    var fx = 1400.0, cx = 959.5, cy = 719.5
+    var distance = 0.25, recessDepth = 0.003, radius = 0.012
+    var offsetX = 0.03, offsetY = -0.015
+    var noise: Float = 0.0005
+
+    var intrinsics: [[Double]] { [[fx, 0, cx], [0, fx, cy], [0, 0, 1]] }
+
+    func inWound(_ x: Double, _ y: Double) -> Bool {
+        let X = (x - cx) / fx * distance - offsetX
+        let Y = (y - cy) / fx * distance - offsetY
+        return X * X + Y * Y <= radius * radius
+    }
+
+    func depthFrame(_ index: Int) -> DepthBundleFrame {
+        var state = UInt64(0x9E3779B97F4A7C15) &* UInt64(index + 1)
+        func uniform() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(state >> 40) / Float(1 << 24)
+        }
+        let sx = Double(imageCols) / Double(depthCols), sy = Double(imageRows) / Double(depthRows)
+        var depth = [Float](repeating: 0, count: depthRows * depthCols)
+        for v in 0..<depthRows {
+            for u in 0..<depthCols {
+                // Depth pixel centre in captured-image pixels (pixel-centre convention).
+                let x = (Double(u) + 0.5) * sx - 0.5, y = (Double(v) + 0.5) * sy - 0.5
+                let z = distance + (inWound(x, y) ? recessDepth : 0)
+                let gauss = (uniform() + uniform() + uniform() + uniform() - 2) * 1.7320508
+                depth[v * depthCols + u] = Float(z) + gauss * noise
+            }
+        }
+        let identity: [[Double]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+        return DepthBundleFrame(depth: depth.withUnsafeBufferPointer { Data(buffer: $0) },
+                                confidence: Data(repeating: 2, count: depthRows * depthCols),
+                                rows: depthRows, cols: depthCols,
+                                timestamp: 1000 + Double(index) / 60,
+                                intrinsics: intrinsics, cameraToWorld: identity,
+                                trackingState: "normal")
+    }
+
+    func imagePlanes() -> CapturedImagePlanes {
+        var luma = Data(count: imageCols * imageRows)
+        luma.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+            for y in 0..<imageRows {
+                for x in 0..<imageCols {
+                    p[y * imageCols + x] = inWound(Double(x), Double(y)) ? 50 : 200
+                }
+            }
+        }
+        let chromaCols = imageCols / 2
+        return CapturedImagePlanes(luma: luma, chroma: Data(repeating: 128, count: chromaCols * 2 * (imageRows / 2)),
+                                   chromaCols: chromaCols, rows: imageRows, cols: imageCols, videoRange: false)
+    }
+}
+// END depth-bundle-core
+
 private func trackingString(_ state: ARCamera.TrackingState) -> String {
     switch state {
     case .normal:
@@ -468,26 +605,14 @@ private func trackingString(_ state: ARCamera.TrackingState) -> String {
     }
 }
 
-private struct PhotoPlanes {
-    let luma: Data
-    let chroma: Data
-    let chromaCols: Int
-    let rows: Int
-    let cols: Int
-    let videoRange: Bool
-}
-
-private struct PendingCapture {
-    var frames: [DepthBundleFrame]
+private struct FinishedCapture {
+    let frames: [DepthBundleFrame]
     let photoIndex: Int
-    let photo: PhotoPlanes
+    let photo: CapturedImagePlanes
     let created: Date
-    var remaining: Int
 }
 
 class RecordSessionViewController : UIViewController, ARSessionDelegate {
-    private let framesBefore = 7
-    private let framesAfter = 7
     private let photoSize = 720
 
     private var unsupported: Bool = false
@@ -496,9 +621,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private var renderer: CameraRenderer?
     private var chosenFpsSetting: Int = 0
 
-    private var ring: [DepthBundleFrame] = []
-    private var shutterRequested = false
-    private var pending: PendingCapture?
+    private var sequencer = CaptureSequencer<CapturedImagePlanes>(framesBefore: 7, framesAfter: 7)
     private var busy = false            // from the shutter press until both files are written
     private var buttonOn = false        // RecordButton's own pressed/idle state
     private var frameCounter = 0
@@ -551,9 +674,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        shutterRequested = false
-        pending = nil
-        ring.removeAll()
+        sequencer.reset()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -582,20 +703,27 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             showUnsupportedAlert()
             return
         }
-        guard !busy else { return }
+        requestCapture()
+    }
+
+    /// Starts a capture with the next depth frame; false while one is already under way.
+    /// Internal rather than private so the Simulator test can drive a capture with synthetic frames.
+    @discardableResult
+    func requestCapture() -> Bool {
+        guard !busy, sequencer.requestShutter() else { return false }
         busy = true
-        shutterRequested = true
         showStatus("Hold still...", seconds: 10)
+        return true
     }
 
     private func copyDepthFrame(_ frame: ARFrame) -> DepthBundleFrame? {
         guard let sd = frame.sceneDepth,
               CVPixelBufferGetPixelFormatType(sd.depthMap) == kCVPixelFormatType_DepthFloat32,
-              let depth = packedPlane(sd.depthMap, plane: nil, bytesPerPixel: 4) else { return nil }
+              let depth = packPixelBuffer(sd.depthMap, plane: nil, bytesPerPixel: 4) else { return nil }
         var confidence: Data? = nil
         if let cm = sd.confidenceMap,
            CVPixelBufferGetPixelFormatType(cm) == kCVPixelFormatType_OneComponent8,
-           let c = packedPlane(cm, plane: nil, bytesPerPixel: 1),
+           let c = packPixelBuffer(cm, plane: nil, bytesPerPixel: 1),
            c.rows == depth.rows, c.cols == depth.cols {
             confidence = c.data
         }
@@ -607,55 +735,43 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                                 trackingState: trackingString(frame.camera.trackingState))
     }
 
-    private func copyPhotoPlanes(_ frame: ARFrame) -> PhotoPlanes? {
+    private func copyPhotoPlanes(_ frame: ARFrame) -> CapturedImagePlanes? {
         let pb = frame.capturedImage
         let format = CVPixelBufferGetPixelFormatType(pb)
         let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         guard videoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
               CVPixelBufferGetPlaneCount(pb) == 2,
-              let y = packedPlane(pb, plane: 0, bytesPerPixel: 1),
-              let c = packedPlane(pb, plane: 1, bytesPerPixel: 2),
+              let y = packPixelBuffer(pb, plane: 0, bytesPerPixel: 1),
+              let c = packPixelBuffer(pb, plane: 1, bytesPerPixel: 2),
               y.cols >= y.rows else { return nil }
-        return PhotoPlanes(luma: y.data, chroma: c.data, chromaCols: c.cols,
-                           rows: y.rows, cols: y.cols, videoRange: videoRange)
+        return CapturedImagePlanes(luma: y.data, chroma: c.data, chromaCols: c.cols,
+                                   rows: y.rows, cols: y.cols, videoRange: videoRange)
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         self.renderer!.render(frame: frame)
         // Copy now: holding on to ARFrames stalls the session.
         guard let depthFrame = copyDepthFrame(frame) else { return }
+        process(depthFrame: depthFrame, photo: { self.copyPhotoPlanes(frame) })
+    }
+
+    /// One depth frame from the session (or a synthetic one in the Simulator test).
+    func process(depthFrame: DepthBundleFrame, photo: () -> CapturedImagePlanes?) {
         frameCounter += 1
-
-        if var capture = pending {
-            capture.frames.append(depthFrame)
-            capture.remaining -= 1
-            if capture.remaining <= 0 {
-                pending = nil
-                finishCapture(capture)
-            } else {
-                pending = capture
-            }
-        } else if shutterRequested {
-            shutterRequested = false
-            if let photo = copyPhotoPlanes(frame) {
-                var frames = ring
-                frames.append(depthFrame)
-                pending = PendingCapture(frames: frames, photoIndex: ring.count, photo: photo,
-                                         created: Date(), remaining: framesAfter)
-            } else {
-                captureWritten(.failure(DepthBundleError("unsupported camera image format")))
-            }
+        switch sequencer.add(depthFrame, photo: photo) {
+        case .finished(let frames, let photoIndex, let image):
+            finishCapture(FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date()))
+        case .photoUnavailable:
+            captureWritten(.failure(DepthBundleError("unsupported camera image format")))
+        case .none:
+            break
         }
-
-        ring.append(depthFrame)
-        if ring.count > framesBefore { ring.removeFirst(ring.count - framesBefore) }
-
         if frameCounter % 15 == 0 && !busy && Date() >= statusUntil {
             updateGuidance(depthFrame)
         }
     }
 
-    private func finishCapture(_ capture: PendingCapture) {
+    private func finishCapture(_ capture: FinishedCapture) {
         let geometry = PhotoGeometry(sourceRows: capture.photo.rows, sourceCols: capture.photo.cols,
                                      outSize: photoSize)
         let device = deviceInfo()
@@ -673,7 +789,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
     }
 
-    private static func writeCapture(_ capture: PendingCapture, geometry g: PhotoGeometry,
+    private static func writeCapture(_ capture: FinishedCapture, geometry g: PhotoGeometry,
                                      device: [String: Any]) throws -> String {
         let fm = FileManager.default
         let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
