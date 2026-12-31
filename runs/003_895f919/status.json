@@ -1,0 +1,51 @@
+{
+ "sha": "895f9199708788791b45a4bd3fbe3dbea8e44b79",
+ "subject": "Close-up step: Skip/Done title shows at once; shorter saved line",
+ "ok": true,
+ "steps": [
+  {
+   "name": "App icons (Git LFS, or plain placeholders if LFS is unavailable)",
+   "exit": 0,
+   "seconds": 0.4,
+   "log": "01_app_icons_git_lfs_or_plain_placeholders_.log"
+  },
+  {
+   "name": "Check the 3d_exporter controller is in the source",
+   "exit": 0,
+   "seconds": 0.0,
+   "log": "02_check_the_3d_exporter_controller_is_in_t.log"
+  },
+  {
+   "name": "Select the newest released Xcode",
+   "exit": 0,
+   "seconds": 2.3,
+   "log": "03_select_the_newest_released_xcode.log"
+  },
+  {
+   "name": "Test the bundle writer on the Mac (format, photo mapping, zip)",
+   "exit": 0,
+   "seconds": 34.2,
+   "log": "04_test_the_bundle_writer_on_the_mac_format.log"
+  },
+  {
+   "name": "Build (unsigned)",
+   "exit": 0,
+   "seconds": 34.1,
+   "log": "05_build_unsigned.log"
+  },
+  {
+   "name": "Rename (so it sits next to the App Store Stray Scanner) and package",
+   "exit": 0,
+   "seconds": 0.1,
+   "log": "06_rename_so_it_sits_next_to_the_app_store_.log"
+  },
+  {
+   "name": "Simulator test (capture screen, unsupported-device path, synthetic capture and close-up)",
+   "exit": 0,
+   "seconds": 340.7,
+   "log": "08_simulator_test_capture_screen_unsupporte.log"
+  }
+ ],
+ "seconds": 412.4,
+ "finished": "2026-12-31T10:08:48Z"
+}
