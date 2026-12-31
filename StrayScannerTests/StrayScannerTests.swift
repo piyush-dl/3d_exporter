@@ -122,6 +122,12 @@ final class ExporterSimulatorTests: XCTestCase {
         XCTAssertTrue(status.contains("15 frames"), "status label: \(status)")
         XCTAssertEqual(files.filter { $0.pathExtension == "jpg" }.count, 1, "\(files)")
         XCTAssertEqual(files.filter { $0.lastPathComponent.hasSuffix("_depth.zip") }.count, 1, "\(files)")
+        // The zip carries a copy of the photo (stored, so its bytes appear as they are).
+        let firstZip = try XCTUnwrap(files.first { $0.lastPathComponent.hasSuffix("_depth.zip") })
+        let firstJpg = try XCTUnwrap(files.first { $0.pathExtension == "jpg" })
+        let zipBytes = try Data(contentsOf: firstZip), jpgBytes = try Data(contentsOf: firstJpg)
+        XCTAssertNotNil(zipBytes.range(of: jpgBytes), "the depth zip contains the photo")
+        XCTAssertNotNil(zipBytes.range(of: Data(firstJpg.lastPathComponent.utf8)), "under the photo's name")
         XCTAssertTrue(controller.requestCapture(), "a new capture can start once the last one is saved")
         XCTAssertFalse(dismissed)
 

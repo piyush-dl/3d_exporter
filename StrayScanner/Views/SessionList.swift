@@ -160,7 +160,7 @@ struct SettingsView: View {
                     Label(folderName ?? "This iPhone (3d_exporter > captures)",
                           systemImage: folderName == nil ? "iphone" : "folder")
                         .accessibilityIdentifier("captureFolder")
-                    Button("Choose folder (OneDrive, iCloud Drive, ...)") { picking = true }
+                    Button("Choose folder (On My iPhone or iCloud Drive)") { picking = true }
                     if folderName != nil {
                         Button("Save on this iPhone instead") {
                             CaptureStorage.useAppFolder()
@@ -177,12 +177,12 @@ struct SettingsView: View {
                     Text("Save captures to")
                 } footer: {
                     Text("""
-                    Every capture (photo and depth zip) is saved only in this folder.
+                    Every capture is saved only in this folder: the photo, and the depth zip, which also \
+                    holds a copy of the photo, so sharing the zip alone sends the whole capture.
 
-                    For OneDrive: tap Choose folder, then Browse and OneDrive. If OneDrive is not listed, tap \
-                    the ... button, then Edit, and turn OneDrive on (the OneDrive app must be installed and \
-                    signed in). Open the folder you want (or create one) and tap Open. The OneDrive app \
-                    uploads new captures.
+                    iOS lets apps choose folders only in On My iPhone and iCloud Drive; OneDrive and other \
+                    providers are greyed out. To get captures to OneDrive or Teams, share the _depth.zip \
+                    files from the Files app.
 
                     If the folder cannot be written, that capture is saved on this iPhone instead and the \
                     capture screen says so.

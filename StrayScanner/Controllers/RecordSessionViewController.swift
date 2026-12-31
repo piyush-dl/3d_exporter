@@ -7,12 +7,14 @@
 //
 //  3d_exporter: every press of the record button saves one capture instead of a video:
 //    Documents/captures/<id>.jpg        720x720 photo cut from ARFrame.capturedImage
-//    Documents/captures/<id>_depth.zip  depth bundle, format "dshp-depth-bundle" v1:
+//    Documents/captures/<id>_depth.zip  depth bundle, format "dshp-depth-bundle" v1, which also
+//                                       holds a copy of <id>.jpg so one file is the whole capture:
 //                                       raw Float32 sceneDepth in metres, confidence,
 //                                       intrinsics and poses for up to 7 frames before
 //                                       the photo frame, the photo frame and 7 after.
 //  By default the files are visible in the Files app under On My iPhone > 3d_exporter > captures.
-//  Settings (gear on the home screen) can point captures to another folder once, e.g. in OneDrive;
+//  Settings (gear on the home screen) can point captures to another folder once (On My iPhone or
+//  iCloud Drive; iOS greys out OneDrive and other third-party providers for folder picking);
 //  every capture after that is saved only there (see CaptureStorage).
 //
 
@@ -331,9 +333,11 @@ enum DepthBundleWriter {
         return meta
     }
 
-    /// The depth bundle zip: meta.json, depth/NNN.npy, confidence/NNN.npy.
+    /// The depth bundle zip: meta.json, depth/NNN.npy, confidence/NNN.npy, and the photo when given
+    /// (stored at the root under its own name, so one file carries the whole capture).
     static func makeBundle(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
-                           device: [String: Any], extra: [String: Any] = [:], created: Date = Date()) throws -> Data {
+                           device: [String: Any], extra: [String: Any] = [:], created: Date = Date(),
+                           photo: (name: String, jpeg: Data)? = nil) throws -> Data {
         guard !frames.isEmpty, frames.indices.contains(photoIndex) else {
             throw DepthBundleError("no frames to write")
         }
@@ -346,6 +350,11 @@ enum DepthBundleWriter {
                 throw DepthBundleError("confidence map size does not match depth")
             }
         }
+        var extra = extra
+        if let photo {
+            extra["photo_file"] = photo.name
+            extra["photo_in_bundle"] = true
+        }
         let meta = makeMeta(frames: frames, photoIndex: photoIndex, geometry: g,
                             device: device, extra: extra, created: created)
         guard JSONSerialization.isValidJSONObject(meta) else { throw DepthBundleError("meta.json is not valid JSON") }
@@ -353,6 +362,7 @@ enum DepthBundleWriter {
 
         var zip = StoredZip(date: created)
         zip.add("meta.json", json)
+        if let photo { zip.add(photo.name, photo.jpeg) }
         for (i, f) in frames.enumerated() {
             let name = String(format: "%03d", i)
             zip.add("depth/\(name).npy", npy(f.depth, descr: "<f4", rows: rows, cols: cols))
@@ -811,8 +821,8 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
         let zip = try DepthBundleWriter.makeBundle(frames: capture.frames, photoIndex: capture.photoIndex,
                                                    geometry: g, device: device,
-                                                   extra: ["photo_file": "\(id).jpg"],
-                                                   created: capture.created)
+                                                   created: capture.created,
+                                                   photo: (name: "\(id).jpg", jpeg: jpeg))
         // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
         let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
         return SavedCapture(name: "\(id) (\(capture.frames.count) frames)", place: place)
@@ -925,7 +935,8 @@ private struct SavedCapture {
 // MARK: - Where captures are saved
 
 /// Captures go to the app's own Documents/captures folder, or, once a folder has been chosen in
-/// Settings (for example in OneDrive, whose app then uploads the files), only to that folder.
+/// Settings (On My iPhone or iCloud Drive; iOS does not let apps pick folders in OneDrive and other
+/// third-party providers), only to that folder.
 /// iOS grants access to an outside folder only through the document picker, so the choice is
 /// kept as a bookmark of the picked URL. If the chosen folder cannot be written, the capture is
 /// saved in the app folder instead so it is never lost.

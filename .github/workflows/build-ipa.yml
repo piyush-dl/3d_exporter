@@ -113,18 +113,18 @@ jobs:
                                       trackingState: i == 0 ? "limited:initializing" : "normal")
           }
           let frames = [frame(0, confidence: true), frame(1, confidence: true), frame(2, confidence: false)]
-          do {
-              let zip = try DepthBundleWriter.makeBundle(frames: frames, photoIndex: 1, geometry: g,
-                                                         device: ["model_identifier": "ci"],
-                                                         extra: ["photo_file": "ci.jpg"])
-              try zip.write(to: URL(fileURLWithPath: zipPath))
-              check(true, "bundle written (\(zip.count) bytes)")
-          } catch {
-              check(false, "bundle: \(error)")
-          }
           if let jpeg = DepthBundleWriter.jpeg(rgba: rgba, size: 720) {
               do { try jpeg.write(to: URL(fileURLWithPath: jpgPath)); check(true, "photo written (\(jpeg.count) bytes)") }
               catch { check(false, "photo: \(error)") }
+              do {
+                  let zip = try DepthBundleWriter.makeBundle(frames: frames, photoIndex: 1, geometry: g,
+                                                             device: ["model_identifier": "ci"],
+                                                             photo: (name: "ci.jpg", jpeg: jpeg))
+                  try zip.write(to: URL(fileURLWithPath: zipPath))
+                  check(true, "bundle with photo written (\(zip.count) bytes)")
+              } catch {
+                  check(false, "bundle: \(error)")
+              }
           } else {
               check(false, "JPEG encoding")
           }
@@ -221,11 +221,12 @@ jobs:
               let synRGBA = DepthBundleWriter.renderPhoto(luma: r.photo.luma, chroma: r.photo.chroma, chromaCols: r.photo.chromaCols,
                                                      geometry: sg, videoRange: r.photo.videoRange)
               do {
+                  let synJPEG = DepthBundleWriter.jpeg(rgba: synRGBA, size: 720)!
                   let zip = try DepthBundleWriter.makeBundle(frames: r.frames, photoIndex: r.photoIndex, geometry: sg,
                                                              device: ["model_identifier": "ci-synthetic"],
-                                                             extra: ["photo_file": "synthetic.jpg"])
+                                                             photo: (name: "synthetic.jpg", jpeg: synJPEG))
                   try zip.write(to: URL(fileURLWithPath: CommandLine.arguments[3]))
-                  try DepthBundleWriter.jpeg(rgba: synRGBA, size: 720)!.write(to: URL(fileURLWithPath: CommandLine.arguments[4]))
+                  try synJPEG.write(to: URL(fileURLWithPath: CommandLine.arguments[4]))
                   check(r.frames.count == 15 && r.photoIndex == 7, "synthetic wound capture written (\(zip.count) bytes)")
               } catch { check(false, "synthetic capture: \(error)") }
           } else { check(false, "synthetic capture did not finish") }
@@ -270,6 +271,8 @@ jobs:
           assert abs(g["distance_m"] - 0.251) < 1e-6 and g["high_confidence_share"] == 1.0
           assert abs(g["burst_max_translation_mm"] - 2.0) < 1e-3 and g["all_tracking_normal"] is False
           assert meta["photo_file"] == "ci.jpg" and meta["device"]["model_identifier"] == "ci"
+          assert meta["photo_in_bundle"] is True and "ci.jpg" in z.namelist()
+          assert z.read("ci.jpg") == open(sys.argv[2], "rb").read(), "photo in the bundle differs from the photo file"
           img = Image.open(sys.argv[2])
           assert img.size == (720, 720) and img.mode == "RGB", (img.size, img.mode)
           a = np.asarray(img).astype(int)
