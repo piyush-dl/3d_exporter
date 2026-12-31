@@ -1,60 +1,12 @@
 {
- "run_id": "52765759019",
+ "run_id": "52919821433",
  "runner": "macos-15-intel",
- "runner_name": "GitHub Actions 1000000729",
- "started": "2026-12-30T14:03:54Z",
- "ends_by": "2026-12-30T19:33:53Z",
+ "runner_name": "GitHub Actions 1000000735",
+ "started": "2026-12-31T06:59:17Z",
+ "ends_by": "2026-12-31T12:29:16Z",
  "idle_minutes": 45.0,
- "runs": 4,
+ "runs": 0,
  "state": "idle",
- "sha": "49c9c78ebf453c0f0f399fa3326af7403296b563",
- "updated": "2026-12-30T14:19:38Z",
- "subject": "Simulator test: build the test target for iOS 18.6 like the app",
- "dir": "runs/004_49c9c78",
- "ok": true,
- "steps": [
-  {
-   "name": "App icons (Git LFS, or plain placeholders if LFS is unavailable)",
-   "exit": 0,
-   "seconds": 0.3,
-   "log": "01_app_icons_git_lfs_or_plain_placeholders_.log"
-  },
-  {
-   "name": "Check the 3d_exporter controller is in the source",
-   "exit": 0,
-   "seconds": 0.0,
-   "log": "02_check_the_3d_exporter_controller_is_in_t.log"
-  },
-  {
-   "name": "Select the newest released Xcode",
-   "exit": 0,
-   "seconds": 0.4,
-   "log": "03_select_the_newest_released_xcode.log"
-  },
-  {
-   "name": "Test the bundle writer on the Mac (format, photo mapping, zip)",
-   "exit": 0,
-   "seconds": 28.1,
-   "log": "04_test_the_bundle_writer_on_the_mac_format.log"
-  },
-  {
-   "name": "Build (unsigned)",
-   "exit": 0,
-   "seconds": 4.5,
-   "log": "05_build_unsigned.log"
-  },
-  {
-   "name": "Rename (so it sits next to the App Store Stray Scanner) and package",
-   "exit": 0,
-   "seconds": 0.1,
-   "log": "06_rename_so_it_sits_next_to_the_app_store_.log"
-  },
-  {
-   "name": "Simulator test (capture screen, unsupported-device path, synthetic capture)",
-   "exit": 0,
-   "seconds": 294.3,
-   "log": "08_simulator_test_capture_screen_unsupporte.log"
-  }
- ],
- "seconds": 327.9
+ "sha": null,
+ "updated": "2026-12-31T06:59:17Z"
 }
