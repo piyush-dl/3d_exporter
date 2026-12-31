@@ -11,6 +11,7 @@
 
 import XCTest
 import UIKit
+import SwiftUI
 @testable import StrayScanner
 
 @MainActor
@@ -44,7 +45,33 @@ final class ExporterSimulatorTests: XCTestCase {
         return found
     }
 
+    private func listing(_ dir: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
+    }
+
+    /// One more synthetic capture through the controller; returns the status label once it reads `saved`.
+    private func syntheticCapture(_ controller: RecordSessionViewController, firstFrame: Int,
+                                  alreadyRequested: Bool = false, until saved: String) -> String {
+        let synthetic = SyntheticCapture()
+        if !alreadyRequested {
+            for i in firstFrame..<(firstFrame + 10) { controller.process(depthFrame: synthetic.depthFrame(i), photo: { nil }) }
+            XCTAssertTrue(controller.requestCapture())
+        }
+        for i in (firstFrame + 10)..<(firstFrame + 30) {
+            controller.process(depthFrame: synthetic.depthFrame(i), photo: { synthetic.imagePlanes() })
+        }
+        var status = ""
+        for _ in 0..<150 {
+            wait(0.1)
+            status = views(UILabel.self, in: controller.view).compactMap { $0.text }.joined(separator: " | ")
+            if status.contains(saved) { break }
+        }
+        return status
+    }
+
     func testCaptureScreenAndSyntheticCapture() throws {
+        CaptureStorage.useAppFolder()
+        defer { CaptureStorage.useAppFolder() }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let controller = RecordSessionViewController(nibName: "RecordSessionView",
@@ -103,5 +130,48 @@ final class ExporterSimulatorTests: XCTestCase {
             try? FileManager.default.removeItem(at: target)
             try? FileManager.default.copyItem(at: file, to: target)
         }
+
+        // A folder chosen in Settings (OneDrive on the phone, a plain folder here): later captures
+        // go only there.
+        let chosen = FileManager.default.temporaryDirectory.appendingPathComponent("OneDrive_test", isDirectory: true)
+        try? FileManager.default.removeItem(at: chosen)
+        try FileManager.default.createDirectory(at: chosen, withIntermediateDirectories: true)
+        try CaptureStorage.choose(chosen)
+        XCTAssertEqual(CaptureStorage.chosenFolderName, "OneDrive_test")
+        XCTAssertNil(CaptureStorage.checkChosenFolder())
+        XCTAssertEqual(listing(chosen), [], "the write check leaves nothing behind")
+
+        // The shutter was already pressed above ("a new capture can start").
+        status = syntheticCapture(controller, firstFrame: 100, alreadyRequested: true, until: "Saved #2")
+        XCTAssertTrue(status.contains("Saved #2 to OneDrive_test"), "status label: \(status)")
+        let inChosen = listing(chosen)
+        XCTAssertEqual(inChosen.filter { $0.hasSuffix(".jpg") }.count, 1, "\(inChosen)")
+        XCTAssertEqual(inChosen.filter { $0.hasSuffix("_depth.zip") }.count, 1, "\(inChosen)")
+        XCTAssertEqual(inChosen.count, 2, "\(inChosen)")
+        XCTAssertEqual(listing(docs).count, 2, "nothing new in the app folder: \(listing(docs))")
+        let zipName = try XCTUnwrap(inChosen.first { $0.hasSuffix("_depth.zip") })
+        let zipData = try Data(contentsOf: chosen.appendingPathComponent(zipName))
+        XCTAssertGreaterThan(zipData.count, 100_000)
+        XCTAssertEqual(Array(zipData.prefix(4)), [0x50, 0x4b, 0x03, 0x04], "zip header")
+
+        // The chosen folder has gone: the capture is kept on the iPhone and the screen says so.
+        try FileManager.default.removeItem(at: chosen)
+        status = syntheticCapture(controller, firstFrame: 200, until: "Saved #3")
+        snapshot(window, "4_saved_on_iphone_instead")
+        XCTAssertTrue(status.contains("Saved #3 on iPhone, not in OneDrive_test"), "status label: \(status)")
+        XCTAssertEqual(listing(docs).count, 4, "\(listing(docs))")
+        XCTAssertFalse(dismissed)
+
+        // Settings screen with a folder chosen.
+        try FileManager.default.createDirectory(at: chosen, withIntermediateDirectories: true)
+        try CaptureStorage.choose(chosen)
+        window.rootViewController = UIHostingController(rootView: SettingsView())
+        wait(1.5)
+        snapshot(window, "5_settings")
+        CaptureStorage.useAppFolder()
+        window.rootViewController = UIHostingController(rootView: SettingsView())
+        wait(1.5)
+        snapshot(window, "6_settings_default")
+        try? FileManager.default.removeItem(at: chosen)
     }
 }

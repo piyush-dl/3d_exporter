@@ -177,6 +177,41 @@ jobs:
               last_done = time.time()
           PY
 
+      # A cancelled run is killed before the driver can publish "ended"; record it here so
+      # session.json never shows a dead session as idle.
+      - name: Mark the session ended
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, subprocess, time
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          url = "https://x-access-token:" + token + "@github.com/" + repo + ".git"
+          d = "/tmp/ci-results-final"
+          if subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", "ci-results", url, d]).returncode:
+              raise SystemExit(0)
+          path = os.path.join(d, "session.json")
+          s = json.load(open(path)) if os.path.exists(path) else {}
+          if str(s.get("run_id")) != os.environ["GITHUB_RUN_ID"] or s.get("state") == "ended":
+              raise SystemExit(0)
+          s.update(state="ended", reason="job " + os.environ["JOB_STATUS"],
+                   updated=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+          json.dump(s, open(path, "w"), indent=1)
+          def git(*a):
+              return subprocess.run(["git", *a], cwd=d).returncode
+          git("config", "user.name", "github-actions[bot]")
+          git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+          git("commit", "-q", "-am", "session ended (" + os.environ["JOB_STATUS"] + ")")
+          for attempt in range(3):
+              if git("push", "-q", "origin", "HEAD:ci-results") == 0:
+                  break
+              git("pull", "-q", "--rebase", "origin", "ci-results")
+              time.sleep(3)
+          PY
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

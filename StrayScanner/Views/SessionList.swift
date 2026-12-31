@@ -8,6 +8,7 @@
 
 import SwiftUI
 import CoreData
+import UniformTypeIdentifiers
 
 class SessionListViewModel: ObservableObject {
     private var dataContext: NSManagedObjectContext?
@@ -47,6 +48,7 @@ class SessionListViewModel: ObservableObject {
 struct SessionList: View {
     @ObservedObject var viewModel = SessionListViewModel()
     @State private var showingInfo = false
+    @State private var showingSettings = false
 
     var body: some View {
         ZStack {
@@ -62,6 +64,20 @@ struct SessionList: View {
                         .multilineTextAlignment(.center)
                         .padding([.top, .leading], 15.0)
                     Spacer()
+                    Button(action: {
+                        showingSettings.toggle()
+                    }, label: {
+                        Image(systemName: "gearshape")
+                            .resizable()
+                            .frame(width: 25, height: 25, alignment: .center)
+                            .padding(.top, 17)
+                            .padding(.trailing, 12)
+                            .foregroundColor(Color("TextColor"))
+                    })
+                    .accessibilityLabel("Settings")
+                    .sheet(isPresented: $showingSettings) {
+                        SettingsView()
+                    }
                     Button(action: {
                         showingInfo.toggle()
                     }, label: {
@@ -125,6 +141,82 @@ struct SessionList: View {
         }
         }
         .background(Color("BackgroundColor").edgesIgnoringSafeArea(.all))
+        }
+    }
+}
+
+/// Where captures are saved. Chosen once; every capture after that goes there without asking.
+struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var folderName = CaptureStorage.chosenFolderName
+    @State private var picking = false
+    @State private var message: String?
+    @State private var problem = false
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    Label(folderName ?? "This iPhone (3d_exporter > captures)",
+                          systemImage: folderName == nil ? "iphone" : "folder")
+                        .accessibilityIdentifier("captureFolder")
+                    Button("Choose folder (OneDrive, iCloud Drive, ...)") { picking = true }
+                    if folderName != nil {
+                        Button("Save on this iPhone instead") {
+                            CaptureStorage.useAppFolder()
+                            folderName = nil
+                            message = nil
+                        }
+                    }
+                    if let message {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundColor(problem ? .red : .green)
+                    }
+                } header: {
+                    Text("Save captures to")
+                } footer: {
+                    Text("""
+                    Every capture (photo and depth zip) is saved only in this folder.
+
+                    For OneDrive: tap Choose folder, then Browse and OneDrive. If OneDrive is not listed, tap \
+                    the ... button, then Edit, and turn OneDrive on (the OneDrive app must be installed and \
+                    signed in). Open the folder you want (or create one) and tap Open. The OneDrive app \
+                    uploads new captures.
+
+                    If the folder cannot be written, that capture is saved on this iPhone instead and the \
+                    capture screen says so.
+                    """)
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url):
+                do {
+                    try CaptureStorage.choose(url)
+                    folderName = CaptureStorage.chosenFolderName
+                    if let issue = CaptureStorage.checkChosenFolder() {
+                        problem = true
+                        message = "Cannot save in this folder: \(issue)"
+                    } else {
+                        problem = false
+                        message = "Checked: the app can save in this folder."
+                    }
+                } catch {
+                    problem = true
+                    message = "Could not use that folder: \(error.localizedDescription)"
+                }
+            case .failure(let error):
+                problem = true
+                message = error.localizedDescription
+            }
         }
     }
 }

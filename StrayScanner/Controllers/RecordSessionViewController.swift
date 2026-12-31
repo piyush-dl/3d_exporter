@@ -11,7 +11,9 @@
 //                                       raw Float32 sceneDepth in metres, confidence,
 //                                       intrinsics and poses for up to 7 frames before
 //                                       the photo frame, the photo frame and 7 after.
-//  The files are visible in the Files app under On My iPhone > 3d_exporter > captures.
+//  By default the files are visible in the Files app under On My iPhone > 3d_exporter > captures.
+//  Settings (gear on the home screen) can point captures to another folder once, e.g. in OneDrive;
+//  every capture after that is saved only there (see CaptureStorage).
 //
 
 import Foundation
@@ -782,7 +784,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         let device = deviceInfo()
         showStatus("Saving...", seconds: 10)
         writeQueue.async {
-            let result: Result<String, Error>
+            let result: Result<SavedCapture, Error>
             do {
                 result = .success(try RecordSessionViewController.writeCapture(capture, geometry: geometry, device: device))
             } catch {
@@ -795,12 +797,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     private static func writeCapture(_ capture: FinishedCapture, geometry g: PhotoGeometry,
-                                     device: [String: Any]) throws -> String {
-        let fm = FileManager.default
-        let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = docs.appendingPathComponent("captures", isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
+                                     device: [String: Any]) throws -> SavedCapture {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
@@ -816,17 +813,25 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                                                    geometry: g, device: device,
                                                    extra: ["photo_file": "\(id).jpg"],
                                                    created: capture.created)
-        try jpeg.write(to: dir.appendingPathComponent("\(id).jpg"), options: .atomic)
-        try zip.write(to: dir.appendingPathComponent("\(id)_depth.zip"), options: .atomic)
-        return "\(id) (\(capture.frames.count) frames)"
+        // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
+        let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
+        return SavedCapture(name: "\(id) (\(capture.frames.count) frames)", place: place)
     }
 
-    private func captureWritten(_ result: Result<String, Error>) {
+    private func captureWritten(_ result: Result<SavedCapture, Error>) {
         busy = false
         switch result {
-        case .success(let name):
+        case .success(let saved):
             savedCount += 1
-            showStatus("Saved #\(savedCount)\n\(name)", seconds: 3)
+            switch saved.place {
+            case .app:
+                showStatus("Saved #\(savedCount)\n\(saved.name)", seconds: 3)
+            case .folder(let folder):
+                showStatus("Saved #\(savedCount) to \(folder)\n\(saved.name)", seconds: 3)
+            case .appInstead(let folder, let reason):
+                print("Could not save to \(folder): \(reason)")
+                showStatus("Saved #\(savedCount) on iPhone, not in \(folder)\n\(saved.name)", seconds: 8)
+            }
         case .failure(let error):
             showStatus("Save failed:\n\(error.localizedDescription)", seconds: 8)
         }
@@ -909,5 +914,151 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             self.dismissFunction?()
         }))
         self.present(alert, animated: true)
+    }
+}
+
+private struct SavedCapture {
+    let name: String
+    let place: CaptureStorage.Place
+}
+
+// MARK: - Where captures are saved
+
+/// Captures go to the app's own Documents/captures folder, or, once a folder has been chosen in
+/// Settings (for example in OneDrive, whose app then uploads the files), only to that folder.
+/// iOS grants access to an outside folder only through the document picker, so the choice is
+/// kept as a bookmark of the picked URL. If the chosen folder cannot be written, the capture is
+/// saved in the app folder instead so it is never lost.
+enum CaptureStorage {
+    enum Place: Equatable {
+        case app
+        case folder(String)
+        case appInstead(folder: String, reason: String)
+    }
+
+    private static let bookmarkKey = "CaptureFolderBookmark"
+    private static let nameKey = "CaptureFolderName"
+
+    /// Display name of the chosen folder; nil when captures stay in the app folder.
+    static var chosenFolderName: String? {
+        guard UserDefaults.standard.data(forKey: bookmarkKey) != nil else { return nil }
+        return UserDefaults.standard.string(forKey: nameKey) ?? "chosen folder"
+    }
+
+    static func appFolder() throws -> URL {
+        let fm = FileManager.default
+        let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let dir = docs.appendingPathComponent("captures", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Remembers a folder returned by the document picker for all later captures.
+    static func choose(_ url: URL) throws {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil,
+                                            relativeTo: nil)
+        let name = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? url.lastPathComponent
+        UserDefaults.standard.set(bookmark, forKey: bookmarkKey)
+        UserDefaults.standard.set(name, forKey: nameKey)
+    }
+
+    static func useAppFolder() {
+        UserDefaults.standard.removeObject(forKey: bookmarkKey)
+        UserDefaults.standard.removeObject(forKey: nameKey)
+    }
+
+    private static func chosenFolder() throws -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
+        var stale = false
+        let url: URL
+        do {
+            url = try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
+        } catch {
+            throw DepthBundleError("the folder is no longer available; choose it again in Settings")
+        }
+        if stale {
+            let scoped = url.startAccessingSecurityScopedResource()
+            if let fresh = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil,
+                                                 relativeTo: nil) {
+                UserDefaults.standard.set(fresh, forKey: bookmarkKey)
+            }
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+        return url
+    }
+
+    static func save(_ files: [(name: String, data: Data)]) throws -> Place {
+        let folder: URL?
+        do {
+            folder = try chosenFolder()
+        } catch {
+            try writeToApp(files)
+            return .appInstead(folder: chosenFolderName ?? "chosen folder", reason: error.localizedDescription)
+        }
+        guard let folder else {
+            try writeToApp(files)
+            return .app
+        }
+        let name = chosenFolderName ?? folder.lastPathComponent
+        do {
+            try write(files, into: folder)
+            return .folder(name)
+        } catch {
+            try writeToApp(files)
+            return .appInstead(folder: name, reason: error.localizedDescription)
+        }
+    }
+
+    /// Writes and removes a small file in the chosen folder: nil when that works, else the problem.
+    static func checkChosenFolder() -> String? {
+        do {
+            guard let folder = try chosenFolder() else { return nil }
+            let name = "3d_exporter_write_check.txt"
+            try write([(name: name, data: Data("3d_exporter can save here\n".utf8))], into: folder)
+            let scoped = folder.startAccessingSecurityScopedResource()
+            defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+            var error: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: folder.appendingPathComponent(name),
+                                           options: .forDeleting, error: &error) { url in
+                try? FileManager.default.removeItem(at: url)
+            }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private static func writeToApp(_ files: [(name: String, data: Data)]) throws {
+        let dir = try appFolder()
+        for file in files {
+            try file.data.write(to: dir.appendingPathComponent(file.name), options: .atomic)
+        }
+    }
+
+    /// Coordinated writes, so a file provider such as OneDrive sees whole files and uploads them.
+    private static func write(_ files: [(name: String, data: Data)], into folder: URL) throws {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        var written: [URL] = []
+        do {
+            for file in files {
+                let target = folder.appendingPathComponent(file.name)
+                var coordinationError: NSError?
+                var writeError: Error?
+                NSFileCoordinator().coordinate(writingItemAt: target, options: .forReplacing,
+                                               error: &coordinationError) { url in
+                    do { try file.data.write(to: url) } catch { writeError = error }
+                }
+                if let error = coordinationError { throw error }
+                if let error = writeError { throw error }
+                written.append(target)
+            }
+        } catch {
+            // The whole capture goes to the app folder instead; do not leave half of it here.
+            for url in written { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
     }
 }
