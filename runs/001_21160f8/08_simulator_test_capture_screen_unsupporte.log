@@ -1,0 +1,33 @@
+com.apple.CoreSimulator.SimRuntime.iOS-26-2 iPhone 16 Pro Max
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testAVFModeSyntheticCapture]' started.
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testAVFModeSyntheticCapture]' passed (138.271 seconds).
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testCaptureScreenAndSyntheticCapture]' started.
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testCaptureScreenAndSyntheticCapture]' passed (104.421 seconds).
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testVisionCircleTracker]' started.
+Test Case '-[StrayScannerTests.ExporterSimulatorTests testVisionCircleTracker]' passed (32.951 seconds).
+	 Executed 3 tests, with 0 failures (0 unexpected) in 275.642 (275.732) seconds
+	 Executed 3 tests, with 0 failures (0 unexpected) in 275.642 (275.738) seconds
+	 Executed 3 tests, with 0 failures (0 unexpected) in 275.642 (275.742) seconds
+** TEST SUCCEEDED **
+total 67016
+drwxr-xr-x  21 runner  wheel       672 Dec 31 11:58 .
+drwxrwxrwt  19 root    wheel       608 Dec 31 11:52 ..
+-rw-r--r--   1 runner  wheel    211107 Dec 31 11:57 1_capture_screen.png
+-rw-r--r--   1 runner  wheel    217159 Dec 31 11:55 10_avf_saved.png
+-rw-r--r--   1 runner  wheel    571568 Dec 31 11:57 11_settings_avf.png
+-rw-r--r--   1 runner  wheel    270131 Dec 31 11:57 2_button_in_simulator.png
+-rw-r--r--   1 runner  wheel    216455 Dec 31 11:57 3_after_synthetic_capture.png
+-rw-r--r--   1 runner  wheel    222951 Dec 31 11:57 3a_mark_wound.png
+-rw-r--r--   1 runner  wheel    234753 Dec 31 11:57 3b_closeup.png
+-rw-r--r--   1 runner  wheel    223965 Dec 31 11:58 4_saved_on_iphone_instead.png
+-rw-r--r--   1 runner  wheel    540132 Dec 31 11:58 5_settings.png
+-rw-r--r--   1 runner  wheel    571929 Dec 31 11:58 6_settings_default.png
+-rw-r--r--   1 runner  wheel    218242 Dec 31 11:55 7_avf_capture_screen.png
+-rw-r--r--   1 runner  wheel    222951 Dec 31 11:55 8_avf_mark_wound.png
+-rw-r--r--   1 runner  wheel    237225 Dec 31 11:55 9_avf_closeup.png
+-rw-r--r--   1 runner  wheel  19645205 Dec 31 11:55 simulator_avf_cap_20261231_115514_039_depth.zip
+-rw-r--r--   1 runner  wheel     10418 Dec 31 11:55 simulator_avf_cap_20261231_115514_039.jpg
+-rw-r--r--   1 runner  wheel  10389897 Dec 31 11:57 simulator_cap_20261231_115730_521_depth.zip
+-rw-r--r--   1 runner  wheel     10418 Dec 31 11:57 simulator_cap_20261231_115730_521.jpg
+drwxr-xr-x   4 runner  wheel       128 Dec 31 11:59 tests.xcresult
+-rw-r--r--   1 runner  wheel    209373 Dec 31 11:59 xcodebuild-test.log
