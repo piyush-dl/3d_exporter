@@ -153,6 +153,7 @@ struct SettingsView: View {
     @State private var message: String?
     @State private var problem = false
     @State private var closeupOn = CloseupSetting.enabled
+    @State private var depthSource = DepthSourceSetting.current
 
     var body: some View {
         NavigationView {
@@ -202,6 +203,28 @@ struct SettingsView: View {
                     slowly toward the circle. The app records depth, camera positions and a short video \
                     until the wound is covered (or about 8 seconds), then saves everything in the same \
                     depth zip. Tap Skip to save the photo alone, or Done to stop early.
+                    """)
+                }
+                Section {
+                    Picker("Depth source", selection: Binding(
+                        get: { depthSource },
+                        set: { depthSource = $0; DepthSourceSetting.current = $0 })) {
+                        Text("ARKit").tag(DepthSourceSetting.arkit)
+                        Text("AVFoundation").tag(DepthSourceSetting.avf)
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+                    .accessibilityIdentifier("depthSourcePicker")
+                } header: {
+                    Text("Depth source")
+                } footer: {
+                    Text("""
+                    ARKit: 15 depth frames (256x192, with confidence and camera positions) around the photo; \
+                    the close-up follows the wound with ARKit's camera tracking.
+
+                    AVFoundation ("AVF mode" on the capture screen): 5 photos with unfiltered LiDAR photo \
+                    depth (higher resolution, no confidence or camera positions); the close-up follows the \
+                    circle in the camera image and records the 30 fps depth stream. Applies from the next \
+                    time the capture screen opens.
                     """)
                 }
             }

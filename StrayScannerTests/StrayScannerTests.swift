@@ -6,7 +6,9 @@
 //  "unsupported" there; the test checks the capture screen and the unsupported-device path,
 //  then drives captures through the real controller with synthetic depth frames: one with the
 //  close-up step (mark the wound, move toward it), others skipping it, and checks the files it
-//  saves. Screenshots and the saved files go to $SIMSHOT_DIR (set by the build workflow through
+//  saves. A second test does the same in AVF mode (Settings > Depth source > AVFoundation) with
+//  synthetic photo depth and stream frames, and a third runs the Vision circle tracker on synthetic
+//  camera images. Screenshots and the saved files go to $SIMSHOT_DIR (set by the build workflow through
 //  TEST_RUNNER_SIMSHOT_DIR) and to the test result attachments.
 //
 
@@ -190,8 +192,11 @@ final class ExporterSimulatorTests: XCTestCase {
         XCTAssertNotNil(zipBytes.range(of: Data("closeup/depth/000.npy".utf8)), "close-up depth in the zip")
         let meta = try XCTUnwrap(bundleMeta(zipBytes), "meta.json")
         XCTAssertEqual(meta["closeup_step"] as? String, "recorded")
+        XCTAssertEqual(meta["depth_mode"] as? String, "arkit")
+        XCTAssertEqual(meta["capture_api"] as? String, "ARKit")
         let closeup = try XCTUnwrap(meta["closeup"] as? [String: Any])
         XCTAssertEqual(closeup["stop_reason"] as? String, "coverage")
+        XCTAssertEqual(closeup["tracking"] as? String, "arkit_pose")
         XCTAssertTrue(closeup["video"] is NSNull, "no camera images in the Simulator, so no video")
         let closeupFrames = (closeup["frames"] as? [Any])?.count ?? 0
         XCTAssertGreaterThan(closeupFrames, 10)
@@ -262,5 +267,179 @@ final class ExporterSimulatorTests: XCTestCase {
         wait(1.5)
         snapshot(window, "6_settings_default")
         try? FileManager.default.removeItem(at: chosen)
+    }
+
+    /// AVF mode (Settings > Depth source > AVFoundation) through the real controller: the Simulator
+    /// has no LiDAR camera, so synthetic photo depth and stream frames stand in for it, and the
+    /// close-up gets the wound's true image position where the Vision tracker would report it.
+    func testAVFModeSyntheticCapture() throws {
+        CaptureStorage.useAppFolder()
+        CloseupSetting.enabled = true
+        DepthSourceSetting.current = .avf
+        defer {
+            DepthSourceSetting.current = .arkit
+            CloseupSetting.enabled = true
+            CaptureStorage.useAppFolder()
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = RecordSessionViewController(nibName: "RecordSessionView",
+                                                     bundle: Bundle(for: RecordSessionViewController.self))
+        var dismissed = false
+        controller.setDismissFunction { dismissed = true }
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        wait(2)
+        snapshot(window, "7_avf_capture_screen")
+        var status = self.status(controller)
+        XCTAssertTrue(status.contains("Point at the target") && status.contains("AVF mode"), "status label: \(status)")
+        XCTAssertEqual(views(MetalView.self, in: controller.view).filter { !$0.isHidden }.map { $0.tag }, [1])
+
+        // No LiDAR camera in the Simulator: pressing the button shows the app's alert.
+        let button = try XCTUnwrap(views(RecordButton.self, in: controller.view).first)
+        button.buttonPressed()
+        wait(1.5)
+        let alert = controller.presentedViewController as? UIAlertController
+        XCTAssertEqual(alert?.title, "Unsupported device")
+        XCTAssertTrue(alert?.message?.contains("AVF mode") ?? false, "\(String(describing: alert?.message))")
+        controller.dismiss(animated: false)
+        wait(0.5)
+
+        let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+            .appendingPathComponent("captures", isDirectory: true)
+        try? FileManager.default.removeItem(at: docs)
+        let stream = SyntheticCapture.avfStream, photos = SyntheticCapture.avfPhoto
+        for i in 0..<10 { controller.processStream(frame: stream.depthFrame(i), circle: nil) }
+        XCTAssertTrue(controller.requestCapture())
+        XCTAssertFalse(controller.requestCapture(), "a second press during a capture is ignored")
+        for i in 0..<5 {
+            XCTAssertTrue(i == 0 || self.status(controller).contains("Hold still... \(i)/5"), "status label: \(self.status(controller))")
+            controller.process(photoDepth: photos.depthFrame(100 + i), photo: { photos.imagePlanes() },
+                               info: ["depth_filtered": false, "depth_data_accuracy": "absolute"])
+        }
+        status = waitForStatus(controller, "Tap wound", seconds: 5)
+        XCTAssertTrue(status.contains("Tap wound"), "status label: \(status)")
+        snapshot(window, "8_avf_mark_wound")
+
+        let d0 = stream.distance
+        let centre = stream.woundCentre(at: d0)
+        let edge = (x: centre.x + stream.radius / d0 * stream.fx, y: centre.y)
+        XCTAssertTrue(controller.markTarget(centre: centre, edge: edge))
+        XCTAssertTrue(self.status(controller).contains("Move slowly"), "status label: \(self.status(controller))")
+        let done = views(UIButton.self, in: controller.view).first { !$0.isHidden && $0.title(for: .normal) == "Done" }
+        XCTAssertNotNil(done, "Done button shown while recording the close-up")
+
+        // 25 cm to 12 cm at 30 fps, with a short tracking dropout, then hold until the step stops itself.
+        for k in 0..<300 {
+            let d = max(0.12, 0.25 - 0.13 * Double(k) / 60)
+            let lost = k >= 20 && k < 24
+            controller.processStream(frame: stream.approachFrame(10 + 2 * k, at: d),
+                                     circle: lost ? nil : stream.woundCentre(at: d))
+            if k == 50 {
+                wait(0.3)
+                snapshot(window, "9_avf_closeup")
+            }
+            if self.status(controller).contains("Sav") { break }
+        }
+        status = waitForStatus(controller, "Saved #1")
+        snapshot(window, "10_avf_saved")
+        XCTAssertTrue(status.contains("Saved #1") && status.contains("(5 + ") && status.contains("close-up"),
+                      "status label: \(status)")
+        let files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
+        let zipURL = try XCTUnwrap(files.first { $0.lastPathComponent.hasSuffix("_depth.zip") }, "\(files)")
+        let meta = try XCTUnwrap(bundleMeta(try Data(contentsOf: zipURL)), "meta.json")
+        XCTAssertEqual(meta["capture_api"] as? String, "AVFoundation")
+        XCTAssertEqual(meta["depth_source"] as? String, "builtInLiDARDepthCamera.photo.unfiltered")
+        XCTAssertEqual(meta["depth_mode"] as? String, "avf")
+        XCTAssertEqual(meta["depth_size"] as? [Int], [576, 768])
+        XCTAssertEqual((meta["photo"] as? [String: Any])?["source"] as? String, "AVCapturePhoto.pixelBuffer")
+        XCTAssertEqual((meta["photo"] as? [String: Any])?["frame_index"] as? Int, 0)
+        XCTAssertEqual(meta["burst_photos"] as? Int, 5)
+        let frames = try XCTUnwrap(meta["frames"] as? [[String: Any]])
+        XCTAssertEqual(frames.count, 5)
+        XCTAssertTrue(frames.allSatisfy { $0["camera_to_world"] is NSNull && $0["tracking_state"] is NSNull && $0["confidence"] is NSNull },
+                      "AVF frames have no pose, tracking state or confidence")
+        XCTAssertTrue((meta["guidance"] as? [String: Any])?["all_tracking_normal"] is NSNull)
+        XCTAssertEqual(meta["closeup_step"] as? String, "recorded")
+        let closeup = try XCTUnwrap(meta["closeup"] as? [String: Any])
+        XCTAssertEqual(closeup["tracking"] as? String, "vision")
+        XCTAssertEqual(closeup["stop_reason"] as? String, "coverage")
+        XCTAssertEqual(closeup["depth_size"] as? [Int], [240, 320])
+        XCTAssertLessThan((closeup["min_distance_m"] as? Double) ?? 1, 0.15)
+        let closeupFrames = try XCTUnwrap(closeup["frames"] as? [[String: Any]])
+        XCTAssertGreaterThan(closeupFrames.count, 10)
+        XCTAssertEqual((closeupFrames.first?["circle_image"] as? [Double])?.count, 3)
+        XCTAssertTrue(closeupFrames.contains { $0["circle_image"] is NSNull }, "the dropout is recorded as null")
+        for file in files {
+            let target = outDir.appendingPathComponent("simulator_avf_" + file.lastPathComponent)
+            try? FileManager.default.removeItem(at: target)
+            try? FileManager.default.copyItem(at: file, to: target)
+        }
+
+        // Second capture, close-up skipped.
+        XCTAssertTrue(controller.requestCapture())
+        for i in 0..<5 {
+            controller.process(photoDepth: photos.depthFrame(200 + i), photo: { photos.imagePlanes() })
+        }
+        status = waitForStatus(controller, "Tap wound", seconds: 5)
+        XCTAssertTrue(status.contains("Tap wound"), "status label: \(status)")
+        controller.fpsButtonTapped()
+        status = waitForStatus(controller, "Saved #2")
+        XCTAssertTrue(status.contains("Saved #2") && status.contains("(5 photos)"), "status label: \(status)")
+
+        // A photo without depth fails that capture and says why.
+        XCTAssertTrue(controller.requestCapture())
+        controller.process(photoDepth: nil, photo: { photos.imagePlanes() })
+        status = waitForStatus(controller, "Save failed")
+        XCTAssertTrue(status.contains("came without depth"), "status label: \(status)")
+        XCTAssertFalse(dismissed)
+
+        window.rootViewController = UIHostingController(rootView: SettingsView())
+        wait(1.5)
+        snapshot(window, "11_settings_avf")
+    }
+
+    /// Vision's tracker on synthetic camera images: a dark disc on a textured surface that moves and
+    /// grows, as when the phone approaches. Skipped where Vision cannot run (some Simulators).
+    func testVisionCircleTracker() throws {
+        let cols = 960, rows = 720
+        func texture(_ u: Double, _ v: Double) -> UInt8 {
+            if u * u + v * v < 50 * 50 { return 40 }
+            let a = Int((u / 14).rounded(.down)), b = Int((v / 14).rounded(.down))
+            var h = UInt32(truncatingIfNeeded: (a &* 73856093) ^ (b &* 19349663))
+            h = (h ^ (h >> 13)) &* 0x5bd1e995
+            let value = 90 + Double(h % 120) + 25 * sin(u / 5) * cos(v / 7)
+            return UInt8(min(max(value, 0), 255))
+        }
+        func image(cx: Double, cy: Double, scale: Double) -> CVPixelBuffer? {
+            var pb: CVPixelBuffer?
+            let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+            guard CVPixelBufferCreate(kCFAllocatorDefault, cols, rows, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                      attrs, &pb) == kCVReturnSuccess, let pb else { return nil }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let r0 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), r1 = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+            let y0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0)!.assumingMemoryBound(to: UInt8.self)
+            let c0 = CVPixelBufferGetBaseAddressOfPlane(pb, 1)!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<rows {
+                for x in 0..<cols { y0[y * r0 + x] = texture((Double(x) - cx) / scale, (Double(y) - cy) / scale) }
+            }
+            for y in 0..<(rows / 2) { for x in 0..<cols { c0[y * r1 + x] = 128 } }
+            return pb
+        }
+        let tracker = CircleTracker()
+        var errors: [Double] = []
+        for t in 0..<16 {
+            let s = 1 + 0.04 * Double(t), cx = 400 + 6 * Double(t), cy = 380 - 3 * Double(t)
+            let pb = try XCTUnwrap(image(cx: cx, cy: cy, scale: s))
+            if t == 0 { tracker.start(centre: (x: cx, y: cy), radius: 50, imageRows: rows, imageCols: cols) }
+            let found = tracker.track(pb)
+            if let e = tracker.lastError { throw XCTSkip("Vision tracking does not run here: \(e)") }
+            if let found { errors.append(((found.x - cx) * (found.x - cx) + (found.y - cy) * (found.y - cy)).squareRoot()) }
+        }
+        print("Vision circle tracker: \(errors.count) of 16 frames, errors \(errors.map { Int($0.rounded()) }) px")
+        XCTAssertGreaterThanOrEqual(errors.count, 8, "frames tracked")
+        XCTAssertLessThan(errors.max() ?? 1e9, 25, "centre error in pixels")
     }
 }

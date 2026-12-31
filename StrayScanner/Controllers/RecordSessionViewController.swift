@@ -20,6 +20,9 @@
 //  Settings (gear on the home screen) can point captures to another folder once (On My iPhone or
 //  iCloud Drive; iOS greys out OneDrive and other third-party providers for folder picking);
 //  every capture after that is saved only there (see CaptureStorage).
+//  Settings > Depth source can switch to AVFoundation ("AVF mode"): each capture is then 5 photos with
+//  unfiltered LiDAR photo depth (no confidence or camera poses), and the close-up step follows the
+//  marked circle in the camera image (Vision) and records the synchronised 30 fps depth stream.
 //
 
 import Foundation
@@ -27,6 +30,7 @@ import UIKit
 import Metal
 import ARKit
 import AVFoundation
+import Vision
 import CoreVideo
 import ImageIO
 import CoreGraphics
@@ -64,8 +68,19 @@ struct DepthBundleFrame {
     var cols: Int
     var timestamp: Double
     var intrinsics: [[Double]]     // rows of the 3x3 matrix, pixels of the captured image
-    var cameraToWorld: [[Double]]  // rows of ARCamera.transform, ARKit axes, unchanged
-    var trackingState: String
+    var cameraToWorld: [[Double]]  // rows of ARCamera.transform, ARKit axes, unchanged; noPose if untracked
+    var trackingState: String?     // nil when the capture API does not track the camera
+
+    /// Pose of a frame from a capture API without camera tracking; written to meta.json as null.
+    static let noPose: [[Double]] = Array(repeating: Array(repeating: Double.nan, count: 4), count: 4)
+    static let identityPose: [[Double]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+}
+
+/// Which API produced the frames and the photo; written to meta.json.
+struct CaptureSource {
+    var captureAPI = "ARKit"
+    var depthSource = "sceneDepth"
+    var photoSource = "capturedImage"
 }
 
 /// Photo = captured image rotated 90 degrees clockwise to portrait, centre-cropped to a square,
@@ -233,14 +248,32 @@ enum DepthBundleWriter {
 
     private static func matrixOrNull(_ m: [[Double]]) -> Any { allFinite(m) ? m : NSNull() }
 
-    /// Median depth and share of high-confidence pixels in the centre 50% of a frame.
-    static func centreStats(_ f: DepthBundleFrame) -> (distanceM: Double?, highConfidence: Double?) {
+    private static func stringOrNull(_ s: String?) -> Any { s.map { $0 as Any } ?? NSNull() }
+
+    /// Intrinsics given for an image of size `reference`, for the same view at `size` (pixel-centre
+    /// rule, as the pipeline's depth_intrinsics: c' = (c + 0.5) * s - 0.5).
+    static func scaleIntrinsics(_ k: [[Double]], reference: (cols: Int, rows: Int),
+                                to size: (cols: Int, rows: Int)) throws -> [[Double]] {
+        guard k.count == 3, k.allSatisfy({ $0.count == 3 }), reference.cols > 0, reference.rows > 0,
+              size.cols > 0, size.rows > 0 else {
+            throw DepthBundleError("intrinsics are not a 3x3 matrix for a known image size")
+        }
+        let sx = Double(size.cols) / Double(reference.cols), sy = Double(size.rows) / Double(reference.rows)
+        return [[k[0][0] * sx, k[0][1] * sx, (k[0][2] + 0.5) * sx - 0.5],
+                [k[1][0] * sy, k[1][1] * sy, (k[1][2] + 0.5) * sy - 0.5],
+                [0, 0, 1]]
+    }
+
+    /// Median depth, share of high-confidence pixels (nil without confidence) and share of pixels with
+    /// valid depth in the centre 50% of a frame.
+    static func centreStats(_ f: DepthBundleFrame) -> (distanceM: Double?, highConfidence: Double?, validShare: Double?) {
         var depths: [Float] = []
-        var high = 0, total = 0
+        var high = 0, total = 0, sampled = 0
         f.depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let d = raw.bindMemory(to: Float.self)
             for y in stride(from: f.rows / 4, to: 3 * f.rows / 4, by: 2) {
                 for x in stride(from: f.cols / 4, to: 3 * f.cols / 4, by: 2) {
+                    sampled += 1
                     let v = d[y * f.cols + x]
                     if v.isFinite && v > 0 { depths.append(v) }
                 }
@@ -259,7 +292,8 @@ enum DepthBundleWriter {
         depths.sort()
         let median: Double? = depths.isEmpty ? nil : Double(depths[depths.count / 2])
         let share: Double? = total == 0 ? nil : Double(high) / Double(total)
-        return (median, share)
+        let valid: Double? = sampled == 0 ? nil : Double(depths.count) / Double(sampled)
+        return (median, share, valid)
     }
 
     /// Largest camera movement and rotation of any frame relative to the photo frame.
@@ -282,6 +316,7 @@ enum DepthBundleWriter {
 
     static func makeMeta(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
                          device: [String: Any], extra: [String: Any], created: Date,
+                         source: CaptureSource = CaptureSource(),
                          closeup: CloseupRecording? = nil) -> [String: Any] {
         var framesMeta: [[String: Any]] = []
         for (i, f) in frames.enumerated() {
@@ -293,13 +328,13 @@ enum DepthBundleWriter {
                 "timestamp": number(f.timestamp),
                 "intrinsics": f.intrinsics,
                 "camera_to_world": matrixOrNull(f.cameraToWorld),
-                "tracking_state": f.trackingState,
+                "tracking_state": stringOrNull(f.trackingState),
             ])
         }
         let pf = frames[photoIndex]
         let photo: [String: Any] = [
             "size": [g.outSize, g.outSize],
-            "source": "capturedImage",
+            "source": source.photoSource,
             "source_image_size": [g.sourceRows, g.sourceCols],
             "frame_index": photoIndex,
             "timestamp": number(pf.timestamp),
@@ -312,11 +347,14 @@ enum DepthBundleWriter {
         let stats = centreStats(pf)
         if let d = stats.distanceM { guidance["distance_m"] = d }
         if let c = stats.highConfidence { guidance["high_confidence_share"] = c }
+        if let v = stats.validShare { guidance["valid_share"] = v }
         if let motion = burstMotion(frames, reference: photoIndex) {
             guidance["burst_max_translation_mm"] = motion.translationMM
             guidance["burst_max_rotation_deg"] = motion.rotationDeg
         }
-        guidance["all_tracking_normal"] = frames.allSatisfy { $0.trackingState == "normal" }
+        // null when the capture API does not track the camera
+        guidance["all_tracking_normal"] = frames.contains { $0.trackingState == nil }
+            ? NSNull() as Any : frames.allSatisfy { $0.trackingState == "normal" } as Any
 
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -325,8 +363,8 @@ enum DepthBundleWriter {
             "version": 1,
             "created_utc": iso.string(from: created),
             "device": device,
-            "capture_api": "ARKit",
-            "depth_source": "sceneDepth",
+            "capture_api": source.captureAPI,
+            "depth_source": source.depthSource,
             "depth_units": "m",
             "depth_quantization_m": 0,
             "depth_size": [pf.rows, pf.cols],
@@ -344,15 +382,21 @@ enum DepthBundleWriter {
         var framesMeta: [[String: Any]] = []
         for (i, f) in c.frames.enumerated() {
             let name = String(format: "%03d", i)
-            framesMeta.append([
+            var entry: [String: Any] = [
                 "index": i,
                 "depth": "closeup/depth/\(name).npy",
                 "confidence": f.confidence == nil ? NSNull() as Any : "closeup/confidence/\(name).npy" as Any,
                 "timestamp": number(f.timestamp),
                 "intrinsics": f.intrinsics,
                 "camera_to_world": matrixOrNull(f.cameraToWorld),
-                "tracking_state": f.trackingState,
-            ])
+                "tracking_state": stringOrNull(f.trackingState),
+            ]
+            if let circles = c.circles {
+                var value: Any = NSNull()
+                if i < circles.count, let circle = circles[i] { value = circle.map { number($0) } }
+                entry["circle_image"] = value
+            }
+            framesMeta.append(entry)
         }
         let t = c.target
         func vector(_ v: SIMD3<Double>) -> [Any] { [number(v.x), number(v.y), number(v.z)] }
@@ -364,7 +408,8 @@ enum DepthBundleWriter {
         return [
             "frames": framesMeta,
             "depth_size": c.frames.first.map { [$0.rows, $0.cols] as Any } ?? NSNull(),
-            "world": "same ARKit session as frames[].camera_to_world",
+            "world": c.world ?? "same ARKit session as frames[].camera_to_world",
+            "tracking": c.tracking,
             "target": [
                 "centre_world": vector(t.centre),
                 "normal_world": vector(t.normal),
@@ -384,6 +429,7 @@ enum DepthBundleWriter {
     /// (stored at the root under its own name, so one file carries the whole capture).
     static func makeBundle(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
                            device: [String: Any], extra: [String: Any] = [:], created: Date = Date(),
+                           source: CaptureSource = CaptureSource(),
                            photo: (name: String, jpeg: Data)? = nil,
                            closeup: CloseupRecording? = nil) throws -> Data {
         guard !frames.isEmpty, frames.indices.contains(photoIndex) else {
@@ -415,7 +461,7 @@ enum DepthBundleWriter {
             extra["photo_in_bundle"] = true
         }
         let meta = makeMeta(frames: frames, photoIndex: photoIndex, geometry: g,
-                            device: device, extra: extra, created: created, closeup: closeup)
+                            device: device, extra: extra, created: created, source: source, closeup: closeup)
         guard JSONSerialization.isValidJSONObject(meta) else { throw DepthBundleError("meta.json is not valid JSON") }
         let json = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
 
@@ -613,6 +659,81 @@ struct CaptureSequencer<Photo> {
     }
 }
 
+/// The camera image's two planes (bi-planar 420 YCbCr, landscape), row padding removed.
+func capturedPlanes(_ pb: CVPixelBuffer) -> CapturedImagePlanes? {
+    let format = CVPixelBufferGetPixelFormatType(pb)
+    let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    guard videoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+          CVPixelBufferGetPlaneCount(pb) == 2,
+          let y = packPixelBuffer(pb, plane: 0, bytesPerPixel: 1),
+          let c = packPixelBuffer(pb, plane: 1, bytesPerPixel: 2),
+          y.cols >= y.rows else { return nil }
+    return CapturedImagePlanes(luma: y.data, chroma: c.data, chromaCols: c.cols,
+                               rows: y.rows, cols: y.cols, videoRange: videoRange)
+}
+
+/// AVF mode: one capture is `count` photos taken one after another, each delivering its own depth
+/// map. The first photo's image becomes the capture's photo, so the photo frame is index 0.
+struct PhotoBurst<Photo> {
+    enum Event {
+        case ignored                          // no burst under way
+        case next(taken: Int, of: Int)        // take the next photo
+        case finished(frames: [DepthBundleFrame], photoIndex: Int, photo: Photo)
+        case photoUnavailable
+        case failed(String)
+    }
+
+    private(set) var count = 0
+    private(set) var frames: [DepthBundleFrame] = []
+    private(set) var isCapturing = false
+    private var photo: Photo?
+
+    var taken: Int { frames.count }
+
+    /// False while a burst is already under way.
+    mutating func start(count: Int) -> Bool {
+        guard !isCapturing, count > 0 else { return false }
+        self.count = count
+        frames = []
+        photo = nil
+        isCapturing = true
+        return true
+    }
+
+    mutating func reset() {
+        isCapturing = false
+        frames = []
+        photo = nil
+    }
+
+    /// The depth of one delivered photo (nil when it came without depth); `makePhoto` is called for
+    /// the first photo only.
+    mutating func add(_ frame: DepthBundleFrame?, photo makePhoto: () -> Photo?) -> Event {
+        guard isCapturing else { return .ignored }
+        guard let frame else {
+            let number = frames.count + 1
+            reset()
+            return .failed("photo \(number) of \(count) came without depth")
+        }
+        if let first = frames.first, first.rows != frame.rows || first.cols != frame.cols {
+            reset()
+            return .failed("depth size changed during the capture (\(first.cols)x\(first.rows), then \(frame.cols)x\(frame.rows))")
+        }
+        if frames.isEmpty {
+            guard let image = makePhoto() else {
+                reset()
+                return .photoUnavailable
+            }
+            photo = image
+        }
+        frames.append(frame)
+        guard frames.count >= count, let image = photo else { return .next(taken: frames.count, of: count) }
+        let done = frames
+        reset()
+        return .finished(frames: done, photoIndex: 0, photo: image)
+    }
+}
+
 /// A made-up capture for the build workflow's tests (CI Macs and the Simulator have no LiDAR);
 /// the app never uses it. A flat surface faces the camera at `distance`, with a flat-bottomed
 /// circular recess (the "wound") `recessDepth` deeper, centred (offsetX, offsetY) metres from the
@@ -624,6 +745,30 @@ struct SyntheticCapture {
     var offsetX = 0.03, offsetY = -0.015
     var noise: Float = 0.0005
     var cameraWorldZ = 0.0          // camera position along the world z axis (ARKit: toward the viewer)
+    var withConfidence = true       // false: no confidence map, as from AVFoundation
+    var posed = true                // false: no camera pose or tracking state, as from AVFoundation
+
+    /// AVFoundation-like stream depth (320x240) and photo depth (768x576): no confidence, no pose.
+    static var avfStream: SyntheticCapture {
+        var s = SyntheticCapture()
+        s.depthCols = 320
+        s.depthRows = 240
+        s.withConfidence = false
+        s.posed = false
+        return s
+    }
+
+    static var avfPhoto: SyntheticCapture {
+        var s = avfStream
+        s.depthCols = 768
+        s.depthRows = 576
+        return s
+    }
+
+    /// Captured-image pixel of the wound centre when the surface is `d` away.
+    func woundCentre(at d: Double) -> (x: Double, y: Double) {
+        (cx + offsetX / d * fx, cy + offsetY / d * fx)
+    }
 
     var intrinsics: [[Double]] { [[fx, 0, cx], [0, fx, cy], [0, 0, 1]] }
 
@@ -652,11 +797,11 @@ struct SyntheticCapture {
         }
         let pose: [[Double]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, cameraWorldZ], [0, 0, 0, 1]]
         return DepthBundleFrame(depth: depth.withUnsafeBufferPointer { Data(buffer: $0) },
-                                confidence: Data(repeating: 2, count: depthRows * depthCols),
+                                confidence: withConfidence ? Data(repeating: 2, count: depthRows * depthCols) : nil,
                                 rows: depthRows, cols: depthCols,
                                 timestamp: 1000 + Double(index) / 60,
-                                intrinsics: intrinsics, cameraToWorld: pose,
-                                trackingState: "normal")
+                                intrinsics: intrinsics, cameraToWorld: posed ? pose : DepthBundleFrame.noPose,
+                                trackingState: posed ? "normal" : nil)
     }
 
     /// A frame after the camera has moved straight along its optical axis until the surface is `d` away.
@@ -803,11 +948,13 @@ struct CloseupTracker {
         var depthLostShare = 0.5
         var minConfidence: UInt8 = 2
         var coverageDone = 0.98
+        var trackingLostFrames = 10      // image tracking only (AVF mode)
 
         var asDictionary: [String: Any] {
             ["close_distance_m": closeDistance, "cell_size_m": cellSize, "observations_needed": observationsNeeded,
              "max_seconds": maxSeconds, "depth_lost_frames": depthLostFrames, "depth_lost_share": depthLostShare,
-             "min_confidence": Int(minConfidence), "coverage_done": coverageDone]
+             "min_confidence": Int(minConfidence), "coverage_done": coverageDone,
+             "tracking_lost_frames": trackingLostFrames]
         }
     }
 
@@ -815,6 +962,7 @@ struct CloseupTracker {
         case coverage
         case depthLost = "depth_lost"
         case timeLimit = "time_limit"
+        case trackingLost = "tracking_lost"
     }
 
     struct Update {
@@ -937,6 +1085,165 @@ struct CloseupRecording {
     var minDistance: Double?
     var settings: [String: Any]
     var video: CloseupVideo? = nil
+    var tracking = "arkit_pose"           // how the target was followed: "arkit_pose" or "vision"
+    var circles: [[Double]?]? = nil       // per frame: tracked circle (image x, y, radius px) or nil
+    var world: String? = nil              // what target.centre_world is relative to, when not ARKit's world
+}
+
+/// Close-up without camera tracking (AVF mode). An image tracker reports where the marked circle's
+/// centre is in each frame (nil when it lost it); the circle's size follows from the depth inside
+/// it, since the wound keeps its size in metres. Coverage counts, for points on a 2 mm grid over the
+/// disc (placed in the image around the tracked centre at that scale, facing the camera), the close
+/// frames whose depth there is valid and within 2 cm of the circle's depth. Same settings, stop
+/// rules and updates as CloseupTracker, plus tracking_lost.
+struct CircleCloseupTracker {
+    typealias Settings = CloseupTracker.Settings
+    typealias Stop = CloseupTracker.Stop
+    typealias Update = CloseupTracker.Update
+
+    static let depthTolerance = 0.02
+
+    let target: CloseupTarget              // camera axes of the marking frame
+    let imageRows: Int
+    let imageCols: Int
+    let settings: Settings
+    private(set) var offsets: [SIMD2<Double>] = []     // metres from the centre, image x right, y down
+    private(set) var counts: [Int] = []
+    private(set) var frames: [DepthBundleFrame] = []
+    private(set) var circles: [[Double]?] = []
+    private(set) var minDistance = Double.infinity
+    private(set) var coverage = 0.0
+    private(set) var stop: Stop?
+    private var startTimestamp: Double?
+    private var lostRun = 0
+    private var missingRun = 0
+    private var radiusImage: Double
+    private var lastDistance: Double?
+
+    init(target: CloseupTarget, imageRows: Int, imageCols: Int, settings: Settings = Settings()) {
+        self.target = target
+        self.imageRows = imageRows
+        self.imageCols = imageCols
+        self.settings = settings
+        radiusImage = target.radiusImage
+        let steps = Int(target.radius / settings.cellSize)
+        for i in -steps...steps {
+            for j in -steps...steps {
+                let x = Double(i) * settings.cellSize, y = Double(j) * settings.cellSize
+                if x * x + y * y <= target.radius * target.radius { offsets.append(SIMD2<Double>(x, y)) }
+            }
+        }
+        counts = Array(repeating: 0, count: offsets.count)
+    }
+
+    /// Median valid depth inside a circle given in captured-image pixels, on the frame's grid.
+    static func depthInside(_ f: DepthBundleFrame, centre c: (x: Double, y: Double), radius r: Double,
+                            imageRows: Int, imageCols: Int) -> Double? {
+        let sx = Double(f.cols) / Double(imageCols), sy = Double(f.rows) / Double(imageRows)
+        let gu = (c.x + 0.5) * sx - 0.5, gv = (c.y + 0.5) * sy - 0.5
+        let rx = max(r * sx, 1), ry = max(r * sy, 1)
+        guard gu + rx >= 0, gv + ry >= 0, gu - rx <= Double(f.cols - 1), gv - ry <= Double(f.rows - 1) else { return nil }
+        let x0 = max(Int((gu - rx).rounded(.down)), 0), x1 = min(Int((gu + rx).rounded(.up)), f.cols - 1)
+        let y0 = max(Int((gv - ry).rounded(.down)), 0), y1 = min(Int((gv + ry).rounded(.up)), f.rows - 1)
+        guard x0 <= x1, y0 <= y1 else { return nil }
+        var values: [Double] = []
+        f.depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for y in y0...y1 {
+                for x in x0...x1 {
+                    let dx = (Double(x) - gu) / rx, dy = (Double(y) - gv) / ry
+                    guard dx * dx + dy * dy <= 1 else { continue }
+                    let i = y * f.cols + x
+                    if let conf = f.confidence, conf[conf.startIndex + i] < 1 { continue }
+                    let d = raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self)
+                    if d.isFinite && d > 0 { values.append(Double(d)) }
+                }
+            }
+        }
+        values.sort()
+        return values.isEmpty ? nil : values[values.count / 2]
+    }
+
+    /// One recorded depth frame and the tracked circle centre in captured-image pixels (nil when the
+    /// image tracker lost the circle); the frame is kept for the bundle until the step stops.
+    mutating func add(_ f: DepthBundleFrame, circle: (x: Double, y: Double)?) -> Update {
+        var u = Update()
+        guard stop == nil else {
+            u.coverage = coverage
+            u.stop = stop
+            return u
+        }
+        frames.append(f)
+        if startTimestamp == nil { startTimestamp = f.timestamp }
+        var record: [Double]? = nil
+        let K = f.intrinsics
+        if let c = circle, K.count == 3, K.allSatisfy({ $0.count == 3 }), K[0][0] > 0, K[1][1] > 0 {
+            missingRun = 0
+            let fx = K[0][0], fy = K[1][1]
+            let sx = Double(f.cols) / Double(imageCols), sy = Double(f.rows) / Double(imageRows)
+            let depth = CircleCloseupTracker.depthInside(f, centre: c, radius: radiusImage,
+                                                         imageRows: imageRows, imageCols: imageCols)
+            if let z = depth {
+                radiusImage = fx * target.radius / z
+                let ax = (c.x - K[0][2]) / fx, ay = (c.y - K[1][2]) / fy
+                let distance = z * (1 + ax * ax + ay * ay).squareRoot()
+                lastDistance = distance
+                minDistance = min(minDistance, distance)
+                u.distance = distance
+                u.close = distance <= settings.closeDistance
+            }
+            let r = radiusImage
+            u.centreImage = c
+            u.radiusImage = r
+            u.inView = c.x - r >= 0 && c.y - r >= 0 && c.x + r <= Double(imageCols - 1) && c.y + r <= Double(imageRows - 1)
+            record = [c.x, c.y, r]
+            var hits: [Int] = []
+            if let z = depth {
+                var seen = 0, good = 0
+                let points = offsets, minConfidence = settings.minConfidence, tolerance = CircleCloseupTracker.depthTolerance
+                f.depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    for (k, o) in points.enumerated() {
+                        let x = c.x + o.x * fx / z, y = c.y + o.y * fy / z
+                        let gx = Int(((x + 0.5) * sx - 0.5).rounded()), gy = Int(((y + 0.5) * sy - 0.5).rounded())
+                        guard gx >= 0, gy >= 0, gx < f.cols, gy < f.rows else { continue }
+                        seen += 1
+                        let i = gy * f.cols + gx
+                        if let conf = f.confidence, conf[conf.startIndex + i] < minConfidence { continue }
+                        let d = Double(raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self))
+                        guard d.isFinite, d > 0, abs(d - z) < tolerance else { continue }
+                        good += 1
+                        hits.append(k)
+                    }
+                }
+                if seen > 0 { u.goodDepthShare = Double(good) / Double(seen) }
+            } else {
+                u.goodDepthShare = 0
+            }
+            if u.close && (f.trackingState == nil || f.trackingState == "normal") {
+                for k in hits { counts[k] += 1 }
+            }
+            let done = counts.reduce(0) { $0 + ($1 >= settings.observationsNeeded ? 1 : 0) }
+            coverage = counts.isEmpty ? 0 : Double(done) / Double(counts.count)
+            if coverage >= settings.coverageDone {
+                stop = .coverage
+            } else if u.inView, let last = lastDistance, last < settings.closeDistance + 0.05,
+                      let share = u.goodDepthShare, share < settings.depthLostShare {
+                lostRun += 1
+                if lostRun >= settings.depthLostFrames { stop = .depthLost }
+            } else {
+                lostRun = 0
+            }
+        } else {
+            missingRun += 1
+            if missingRun >= settings.trackingLostFrames { stop = .trackingLost }
+        }
+        circles.append(record)
+        if stop == nil, let t0 = startTimestamp, f.timestamp.isFinite, f.timestamp - t0 >= settings.maxSeconds {
+            stop = .timeLimit
+        }
+        u.coverage = coverage
+        u.stop = stop
+        return u
+    }
 }// END depth-bundle-core
 
 private func trackingString(_ state: ARCamera.TrackingState) -> String {
@@ -961,6 +1268,8 @@ private struct FinishedCapture {
     let photoIndex: Int
     let photo: CapturedImagePlanes
     let created: Date
+    var extra: [String: Any] = [:]
+    var source = CaptureSource()
 }
 
 private enum CaptureStage {
@@ -976,16 +1285,43 @@ enum CloseupSetting {
     }
 }
 
+/// Settings choice of the depth source for new captures (ARKit unless changed). The capture screen
+/// reads it when it opens.
+enum DepthSourceSetting: String {
+    case arkit
+    case avf
+
+    private static let key = "DepthSource"
+    static var current: DepthSourceSetting {
+        get { UserDefaults.standard.string(forKey: key).flatMap { DepthSourceSetting(rawValue: $0) } ?? .arkit }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    }
+}
+
 class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private let photoSize = 720
     // ARKit runs at 60 fps: the close-up keeps every 3rd depth frame and every 2nd video frame.
     private let closeupDepthStep = 3
     private let closeupVideoStep = 2
+    // AVF mode: photos per capture; the 30 fps stream gives every 2nd depth frame to the close-up
+    // and every camera image to its video.
+    private let avfPhotos = 5
+    private let avfCloseupDepthStep = 2
 
     private var unsupported: Bool = false
     private var arConfiguration: ARWorldTrackingConfiguration?
     private let session = ARSession()
     private var renderer: CameraRenderer?
+
+    private var avfMode = false             // Settings > Depth source, read when the screen loads
+    private var avfCamera: AVFDepthCamera?
+    private var cameraReady = false
+    private var cameraProblem: String?
+    private var avfInfo: [String: Any] = [:]
+    private var burst = PhotoBurst<CapturedImagePlanes>()
+    private var burstNumber = 0
+    private var burstInfo: [String: Any] = [:]   // from the first photo of the burst
+    private var burstStarted = Date()
 
     private var sequencer = CaptureSequencer<CapturedImagePlanes>(framesBefore: 7, framesAfter: 7)
     private var busy = false            // from the shutter press until the capture is written
@@ -998,6 +1334,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private var stage = CaptureStage.idle
     private var pendingCapture: FinishedCapture?
     private var tracker: CloseupTracker?
+    private var circleTracker: CircleCloseupTracker?
     private var closeupFrames = 0
     private var closeupARFrames = 0
     private var lastDepthFrame: DepthBundleFrame?
@@ -1019,6 +1356,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     override func viewDidLoad() {
+        avfMode = DepthSourceSetting.current == .avf
         self.renderer = CameraRenderer(rgbLayer: rgbView.layer, depthLayer: depthView.layer)
         // Camera image first (the xib and renderer default to depth); tapping the picture switches.
         renderer!.renderMode = .rgb
@@ -1029,7 +1367,14 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         rgbView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(viewTapped)))
 
         setViewProperties()
-        session.delegate = self
+        if avfMode {
+            let camera = AVFDepthCamera()
+            camera.onFrame = { [weak self] frame in self?.avfFrame(frame) }
+            camera.onPhoto = { [weak self] shot in self?.avfPhoto(shot) }
+            avfCamera = camera
+        } else {
+            session.delegate = self
+        }
 
         recordButton.setCallback { (pressed: Bool) in
             self.shutterButtonChanged(pressed)
@@ -1054,11 +1399,16 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         timeLabel.numberOfLines = 2
         timeLabel.adjustsFontSizeToFitWidth = true
         timeLabel.minimumScaleFactor = 0.5
-        timeLabel.text = "Point at the target"
+        timeLabel.text = avfMode ? "Point at the target\nAVF mode" : "Point at the target"
     }
 
     override func viewDidDisappear(_ animated: Bool) {
-        session.pause()
+        cameraReady = false
+        if avfMode {
+            avfCamera?.stop()
+        } else {
+            session.pause()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -1066,10 +1416,15 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             finishCloseup(reason: "left_screen", keepVideo: false)
         }
         sequencer.reset()
+        burst.reset()
     }
 
     override func viewDidAppear(_ animated: Bool) {
-        startSession()
+        if avfMode {
+            startAVF()
+        } else {
+            startSession()
+        }
     }
 
     private func startSession() {
@@ -1082,6 +1437,27 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             // Raw per-frame depth. Not smoothedSceneDepth, which is filtered over time.
             config.frameSemantics.insert(.sceneDepth)
             session.run(config)
+        }
+    }
+
+    private func startAVF() {
+        avfCamera?.start { [weak self] setup in
+            guard let self else { return }
+            switch setup {
+            case .ready(let info):
+                self.avfInfo = info
+                self.cameraReady = true
+                self.cameraProblem = nil
+            case .unsupported:
+                print("The LiDAR camera is not available.")
+                self.unsupported = true
+            case .denied:
+                self.cameraProblem = "Camera access is off:\nSettings > 3d_exporter > Camera"
+                self.showStatus(self.cameraProblem!, seconds: 3600)
+            case .failed(let message):
+                self.cameraProblem = "Camera setup failed:\n\(message)"
+                self.showStatus(self.cameraProblem!, seconds: 3600)
+            }
         }
     }
 
@@ -1102,13 +1478,26 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             showUnsupportedAlert()
             return
         }
+        if avfMode && !cameraReady {
+            showStatus(cameraProblem ?? "The camera is starting...", seconds: cameraProblem == nil ? 2 : 3600)
+            DispatchQueue.main.async { [weak self] in self?.releaseButton() }
+            return
+        }
         requestCapture()
     }
 
-    /// Starts a capture with the next depth frame; false while one is already under way.
-    /// Internal rather than private so the Simulator test can drive a capture with synthetic frames.
+    private func releaseButton() {
+        if buttonOn {
+            recordButton.buttonPressed()   // back to idle; its callback reports false
+        }
+    }
+
+    /// Starts a capture (ARKit: with the next depth frame; AVF mode: a burst of photos); false while
+    /// one is already under way. Internal rather than private so the Simulator test can drive a
+    /// capture with synthetic frames.
     @discardableResult
     func requestCapture() -> Bool {
+        if avfMode { return requestBurst() }
         guard !busy, sequencer.requestShutter() else { return false }
         busy = true
         stage = .overview
@@ -1135,33 +1524,20 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                                 trackingState: trackingString(frame.camera.trackingState))
     }
 
-    private func copyPhotoPlanes(_ frame: ARFrame) -> CapturedImagePlanes? {
-        let pb = frame.capturedImage
-        let format = CVPixelBufferGetPixelFormatType(pb)
-        let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        guard videoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-              CVPixelBufferGetPlaneCount(pb) == 2,
-              let y = packPixelBuffer(pb, plane: 0, bytesPerPixel: 1),
-              let c = packPixelBuffer(pb, plane: 1, bytesPerPixel: 2),
-              y.cols >= y.rows else { return nil }
-        return CapturedImagePlanes(luma: y.data, chroma: c.data, chromaCols: c.cols,
-                                   rows: y.rows, cols: y.cols, videoRange: videoRange)
-    }
-
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         self.renderer!.render(frame: frame)
         imageRows = CVPixelBufferGetHeight(frame.capturedImage)
         imageCols = CVPixelBufferGetWidth(frame.capturedImage)
         if stage == .closeup {
             closeupARFrames += 1
-            if (closeupARFrames - 1) % closeupVideoStep == 0 { appendVideo(frame) }
+            if (closeupARFrames - 1) % closeupVideoStep == 0 { appendVideo(frame.capturedImage, timestamp: frame.timestamp) }
         }
         // Copy now: holding on to ARFrames stalls the session.
         guard let depthFrame = copyDepthFrame(frame) else { return }
-        process(depthFrame: depthFrame, photo: { self.copyPhotoPlanes(frame) })
+        process(depthFrame: depthFrame, photo: { capturedPlanes(frame.capturedImage) })
     }
 
-    /// One depth frame from the session (or a synthetic one in the Simulator test).
+    /// One depth frame from the ARKit session (or a synthetic one in the Simulator test).
     func process(depthFrame: DepthBundleFrame, photo: () -> CapturedImagePlanes?) {
         frameCounter += 1
         lastDepthFrame = depthFrame
@@ -1171,14 +1547,11 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
         switch sequencer.add(depthFrame, photo: photo) {
         case .finished(let frames, let photoIndex, let image):
-            let capture = FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date())
+            let capture = FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date(),
+                                          extra: ["depth_mode": "arkit"])
             imageRows = image.rows
             imageCols = image.cols
-            if CloseupSetting.enabled {
-                startMarking(capture)
-            } else {
-                finishCapture(capture, closeup: nil, note: "off")
-            }
+            captureReady(capture)
         case .photoUnavailable:
             captureWritten(.failure(DepthBundleError("unsupported camera image format")))
         case .none:
@@ -1186,6 +1559,99 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
         if frameCounter % 15 == 0 && !busy && Date() >= statusUntil {
             updateGuidance(depthFrame)
+        }
+    }
+
+    private func captureReady(_ capture: FinishedCapture) {
+        if CloseupSetting.enabled {
+            startMarking(capture)
+        } else {
+            finishCapture(capture, closeup: nil, note: "off")
+        }
+    }
+
+    // MARK: - AVF mode
+
+    private func requestBurst() -> Bool {
+        guard !busy, burst.start(count: avfPhotos) else { return false }
+        busy = true
+        stage = .overview
+        burstNumber += 1
+        burstInfo = [:]
+        burstStarted = Date()
+        showStatus("Hold still... 0/\(avfPhotos)", seconds: 30)
+        if cameraReady { avfCamera?.takePhoto() }
+        let number = burstNumber
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.busy, self.burstNumber == number, self.burst.isCapturing else { return }
+            self.burst.reset()
+            self.captureWritten(.failure(DepthBundleError("the camera did not deliver the photos")))
+        }
+        return true
+    }
+
+    private func avfPhoto(_ shot: AVFPhotoShot) {
+        process(photoDepth: shot.depth, photo: { shot.planes }, info: shot.info, problem: shot.problem)
+    }
+
+    /// One photo of an AVF-mode burst from the camera (or a synthetic one in the Simulator test).
+    /// `photo` is only called for the first photo of a burst.
+    func process(photoDepth: DepthBundleFrame?, photo: () -> CapturedImagePlanes?,
+                 info: [String: Any] = [:], problem: String? = nil) {
+        guard burst.isCapturing else { return }
+        if let problem {
+            burst.reset()
+            captureWritten(.failure(DepthBundleError(problem)))
+            return
+        }
+        if burst.taken == 0 { burstInfo = info }
+        switch burst.add(photoDepth, photo: photo) {
+        case .next(let taken, let of):
+            showStatus("Hold still... \(taken)/\(of)", seconds: 30)
+            if cameraReady { avfCamera?.takePhoto() }
+        case .finished(let frames, let photoIndex, let image):
+            var extra = avfInfo
+            for (key, value) in burstInfo { extra[key] = value }
+            extra["burst_photos"] = frames.count
+            extra["burst_seconds"] = Date().timeIntervalSince(burstStarted)
+            extra["photo_pixel_size"] = [image.rows, image.cols]
+            extra["depth_mode"] = "avf"
+            let filtered = burstInfo["depth_filtered"] as? Bool ?? false
+            let source = CaptureSource(captureAPI: "AVFoundation",
+                                       depthSource: "builtInLiDARDepthCamera.photo." + (filtered ? "filtered" : "unfiltered"),
+                                       photoSource: "AVCapturePhoto.pixelBuffer")
+            captureReady(FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date(),
+                                         extra: extra, source: source))
+        case .photoUnavailable:
+            captureWritten(.failure(DepthBundleError("unsupported camera image format")))
+        case .failed(let message):
+            captureWritten(.failure(DepthBundleError(message)))
+        case .ignored:
+            break
+        }
+    }
+
+    private func avfFrame(_ frame: AVFStreamFrame) {
+        renderer?.render(image: frame.image, depth: frame.depthView)
+        imageRows = CVPixelBufferGetHeight(frame.image)
+        imageCols = CVPixelBufferGetWidth(frame.image)
+        if stage == .closeup { appendVideo(frame.image, timestamp: frame.imageTimestamp) }
+        guard let depth = frame.depth else { return }
+        processStream(frame: depth, circle: frame.circle, tracked: frame.tracked)
+    }
+
+    /// One frame of the AVF depth stream (or a synthetic one in the Simulator test). During the
+    /// close-up, `circle` is where the image tracker sees the marked circle's centre (captured-image
+    /// pixels, nil when lost); `tracked` is false for frames from before the tracker started.
+    func processStream(frame: DepthBundleFrame, circle: (x: Double, y: Double)?, tracked: Bool = true) {
+        frameCounter += 1
+        lastDepthFrame = frame
+        if stage == .closeup {
+            if tracked { closeupStreamStep(frame, circle: circle) }
+            return
+        }
+        if frameCounter % 8 == 0 && !busy && Date() >= statusUntil {
+            updateGuidance(frame)
         }
     }
 
@@ -1232,14 +1698,25 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     @discardableResult
     func markTarget(centre: (x: Double, y: Double), edge: (x: Double, y: Double)) -> Bool {
         guard stage == .marking else { return false }
-        guard let frame = lastDepthFrame,
-              let target = CloseupTarget.mark(frame: frame, imageRows: imageRows, imageCols: imageCols,
+        guard var frame = lastDepthFrame else {
+            showStatus("No depth there.\nTap the wound again", seconds: 600)
+            overlay.showMarking()
+            return false
+        }
+        // Without camera tracking the target lives in the marking frame's camera axes.
+        if avfMode { frame.cameraToWorld = DepthBundleFrame.identityPose }
+        guard let target = CloseupTarget.mark(frame: frame, imageRows: imageRows, imageCols: imageCols,
                                               centre: centre, edge: edge) else {
             showStatus("No depth there.\nTap the wound again", seconds: 600)
             overlay.showMarking()
             return false
         }
-        tracker = CloseupTracker(target: target, imageRows: imageRows, imageCols: imageCols)
+        if avfMode {
+            circleTracker = CircleCloseupTracker(target: target, imageRows: imageRows, imageCols: imageCols)
+            avfCamera?.startTracking(centre: target.centreImage, radius: target.radiusImage)
+        } else {
+            tracker = CloseupTracker(target: target, imageRows: imageRows, imageCols: imageCols)
+        }
         closeupFrames = 0
         closeupARFrames = 0
         videoUnavailable = false
@@ -1254,7 +1731,16 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private func closeupStep(_ frame: DepthBundleFrame) {
         closeupFrames += 1
         guard tracker != nil, (closeupFrames - 1) % closeupDepthStep == 0 else { return }
-        let update = tracker!.add(frame)
+        showCloseup(tracker!.add(frame))
+    }
+
+    private func closeupStreamStep(_ frame: DepthBundleFrame, circle: (x: Double, y: Double)?) {
+        closeupFrames += 1
+        guard circleTracker != nil, (closeupFrames - 1) % avfCloseupDepthStep == 0 else { return }
+        showCloseup(circleTracker!.add(frame, circle: circle))
+    }
+
+    private func showCloseup(_ update: CloseupTracker.Update) {
         if let c = update.centreImage, let r = update.radiusImage {
             overlay.showTracking(centre: viewPoint(c), radius: CGFloat(r) * viewPointsPerImagePixel,
                                  progress: update.coverage)
@@ -1281,13 +1767,12 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         return line + "\n" + hint
     }
 
-    private func appendVideo(_ frame: ARFrame) {
+    private func appendVideo(_ image: CVPixelBuffer, timestamp: Double) {
         if videoWriter == nil && !videoUnavailable {
-            videoWriter = CloseupVideoWriter(width: CVPixelBufferGetWidth(frame.capturedImage),
-                                             height: CVPixelBufferGetHeight(frame.capturedImage))
+            videoWriter = CloseupVideoWriter(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
             videoUnavailable = videoWriter == nil
         }
-        videoWriter?.append(frame.capturedImage, timestamp: frame.timestamp)
+        videoWriter?.append(image, timestamp: timestamp)
     }
 
     /// Ends the marking or close-up stage and writes the capture (with whatever the close-up recorded).
@@ -1297,19 +1782,27 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         stage = .saving
         overlay.hide()
         fpsButton.isHidden = true
-        let recorded = tracker
+        avfCamera?.stopTracking()
+        var recording: CloseupRecording?
+        if let t = tracker, !t.frames.isEmpty {
+            recording = CloseupRecording(frames: t.frames, target: t.target, stopReason: reason, coverage: t.coverage,
+                                         minDistance: t.minDistance.isFinite ? t.minDistance : nil,
+                                         settings: t.settings.asDictionary)
+        } else if let t = circleTracker, !t.frames.isEmpty {
+            recording = CloseupRecording(frames: t.frames, target: t.target, stopReason: reason, coverage: t.coverage,
+                                         minDistance: t.minDistance.isFinite ? t.minDistance : nil,
+                                         settings: t.settings.asDictionary, tracking: "vision", circles: t.circles,
+                                         world: "camera axes of the marking frame (x right, y up, z toward the viewer); no camera tracking")
+        }
         tracker = nil
+        circleTracker = nil
         let writer = videoWriter
         videoWriter = nil
-        guard let recorded, !recorded.frames.isEmpty else {
+        guard let recording else {
             writer?.cancel()
             finishCapture(capture, closeup: nil, note: reason)
             return
         }
-        let recording = CloseupRecording(frames: recorded.frames, target: recorded.target, stopReason: reason,
-                                         coverage: recorded.coverage,
-                                         minDistance: recorded.minDistance.isFinite ? recorded.minDistance : nil,
-                                         settings: recorded.settings.asDictionary)
         guard keepVideo, let writer else {
             writer?.cancel()
             finishCapture(capture, closeup: recording, note: "recorded")
@@ -1363,16 +1856,18 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         guard let jpeg = DepthBundleWriter.jpeg(rgba: rgba, size: g.outSize) else {
             throw DepthBundleError("could not encode the photo")
         }
+        var extra = capture.extra
+        extra["closeup_step"] = note
         let zip = try DepthBundleWriter.makeBundle(frames: capture.frames, photoIndex: capture.photoIndex,
-                                                   geometry: g, device: device,
-                                                   extra: ["closeup_step": note],
-                                                   created: capture.created,
+                                                   geometry: g, device: device, extra: extra,
+                                                   created: capture.created, source: capture.source,
                                                    photo: (name: "\(id).jpg", jpeg: jpeg),
                                                    closeup: closeup)
         // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
         let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
         // Short enough for the two-line status label on a phone.
-        let counts = closeup.map { "\(capture.frames.count) + \($0.frames.count) close-up" } ?? "\(capture.frames.count) frames"
+        let unit = capture.source.captureAPI == "ARKit" ? "frames" : "photos"
+        let counts = closeup.map { "\(capture.frames.count) + \($0.frames.count) close-up" } ?? "\(capture.frames.count) \(unit)"
         return SavedCapture(name: "\(id) (\(counts))", place: place)
     }
 
@@ -1396,9 +1891,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         case .failure(let error):
             showStatus("Save failed:\n\(error.localizedDescription)", seconds: 8)
         }
-        if buttonOn {
-            recordButton.buttonPressed()   // back to idle; its callback reports false
-        }
+        releaseButton()
     }
 
     private func deviceInfo() -> [String: Any] {
@@ -1432,7 +1925,11 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             return
         }
         var line = String(format: "%.1f cm", distance * 100)
-        if let high = stats.highConfidence { line += String(format: "  conf %.0f%%", high * 100) }
+        if let high = stats.highConfidence {
+            line += String(format: "  conf %.0f%%", high * 100)
+        } else if let valid = stats.validShare {
+            line += String(format: "  valid %.0f%%", valid * 100)
+        }
         let hint: String
         if distance < 0.18 { hint = "move back" }
         else if distance > 0.35 { hint = "move closer" }
@@ -1470,7 +1967,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     private func showUnsupportedAlert() {
-        let alert = UIAlertController(title: "Unsupported device", message: "This device doesn't seem to have the required level of ARKit support.", preferredStyle: .alert)
+        let message = avfMode
+            ? "AVF mode needs the LiDAR camera (iPhone 12 Pro or later, iOS 16 or later)."
+            : "This device doesn't seem to have the required level of ARKit support."
+        let alert = UIAlertController(title: "Unsupported device", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default, handler: { _ in
             self.dismissFunction?()
         }))
@@ -1796,5 +2296,397 @@ final class CloseupVideoWriter {
     func cancel() {
         if writer.status == .writing { writer.cancelWriting() }
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+// MARK: - AVF mode camera
+
+/// One synchronised frame of the AVF stream: the camera image (420f, landscape as captured), its
+/// depth (Float32, intrinsics for the camera image, no pose), a Metal-ready copy of the depth for the
+/// depth view, and during the close-up the tracked circle centre.
+struct AVFStreamFrame {
+    let image: CVPixelBuffer
+    let imageTimestamp: Double
+    let depth: DepthBundleFrame?
+    let depthView: CVPixelBuffer?
+    let circle: (x: Double, y: Double)?
+    let tracked: Bool              // the circle tracker ran on this frame
+}
+
+/// One photo of an AVF-mode burst, converted on the photo callback's queue.
+struct AVFPhotoShot {
+    var depth: DepthBundleFrame?
+    var planes: CapturedImagePlanes?
+    var info: [String: Any] = [:]
+    var problem: String?
+}
+
+/// Follows the marked circle in the camera image with Vision's object tracker. Captured-image pixels,
+/// x right, y down, pixel (0, 0) is the centre of the top-left pixel. Not thread-safe: use it from one
+/// queue.
+final class CircleTracker {
+    private var handler = VNSequenceRequestHandler()
+    private var request: VNTrackObjectRequest?
+    private(set) var lastError: Error?
+    private(set) var lastConfidence: Float = 0
+    var minConfidence: Float = 0.3
+
+    var isTracking: Bool { request != nil }
+
+    /// The tracked box is a square 3 radii wide (some surroundings help the tracker); it is taken
+    /// from the next image passed to track().
+    func start(centre: (x: Double, y: Double), radius: Double, imageRows: Int, imageCols: Int) {
+        let w = Double(imageCols), h = Double(imageRows)
+        let side = min(3 * max(radius, 10), min(w, h))
+        let x0 = min(max((centre.x + 0.5 - side / 2) / w, 0), 1 - side / w)
+        let y0 = min(max(1 - (centre.y + 0.5 + side / 2) / h, 0), 1 - side / h)   // Vision: origin bottom left
+        let box = CGRect(x: x0, y: y0, width: side / w, height: side / h)
+        let r = VNTrackObjectRequest(detectedObjectObservation: VNDetectedObjectObservation(boundingBox: box))
+        r.trackingLevel = .accurate
+        handler = VNSequenceRequestHandler()
+        request = r
+        lastError = nil
+    }
+
+    func stop() {
+        request = nil
+    }
+
+    /// Circle centre in this image, or nil when the tracker is not sure where it is.
+    func track(_ image: CVPixelBuffer) -> (x: Double, y: Double)? {
+        guard let request else { return nil }
+        do {
+            try handler.perform([request], on: image, orientation: .up)
+        } catch {
+            lastError = error
+            return nil
+        }
+        guard let seen = request.results?.first as? VNDetectedObjectObservation else { return nil }
+        request.inputObservation = seen
+        lastConfidence = seen.confidence
+        guard seen.confidence >= minConfidence else { return nil }
+        let b = seen.boundingBox
+        let w = Double(CVPixelBufferGetWidth(image)), h = Double(CVPixelBufferGetHeight(image))
+        return (Double(b.midX) * w - 0.5, (1 - Double(b.midY)) * h - 0.5)
+    }
+}
+
+/// AVFoundation LiDAR camera for AVF mode: one session with a photo output (photos with unfiltered
+/// depth for the capture), and video plus unfiltered depth data outputs joined by a synchroniser (the
+/// preview, distance guidance and the close-up step).
+final class AVFDepthCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, AVCapturePhotoCaptureDelegate {
+    enum Setup {
+        case ready([String: Any])
+        case unsupported
+        case denied
+        case failed(String)
+    }
+
+    var onFrame: ((AVFStreamFrame) -> Void)?     // main queue
+    var onPhoto: ((AVFPhotoShot) -> Void)?       // main queue
+
+    let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "3d_exporter.avf.session")
+    private let dataQueue = DispatchQueue(label: "3d_exporter.avf.data", qos: .userInitiated)
+    private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let depthOutput = AVCaptureDepthDataOutput()
+    private var synchronizer: AVCaptureDataOutputSynchronizer?
+    private var configured = false              // sessionQueue
+    private var info: [String: Any] = [:]       // sessionQueue
+    private var photoFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+    private let tracker = CircleTracker()       // dataQueue
+    private var frameInFlight = false           // dataQueue
+
+    static func fourCC(_ code: OSType) -> String {
+        let bytes = [24, 16, 8, 0].map { UInt8((code >> UInt32($0)) & 0xFF) }
+        return String(bytes: bytes, encoding: .ascii) ?? "\(code)"
+    }
+
+    private static var lidarAvailable: Bool {
+        if #available(iOS 16.0, *) {
+            return AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil
+        }
+        return false
+    }
+
+    /// `done` runs on the main queue.
+    func start(_ done: @escaping (Setup) -> Void) {
+        let finish = { (setup: Setup) in DispatchQueue.main.async { done(setup) } }
+        guard AVFDepthCamera.lidarAvailable else {
+            finish(.unsupported)
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            sessionQueue.async { finish(self.configureAndRun()) }
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                if granted {
+                    self.sessionQueue.async { finish(self.configureAndRun()) }
+                } else {
+                    finish(.denied)
+                }
+            }
+        default:
+            finish(.denied)
+        }
+    }
+
+    func stop() {
+        sessionQueue.async {
+            if self.session.isRunning { self.session.stopRunning() }
+        }
+        dataQueue.async { self.tracker.stop() }
+    }
+
+    func startTracking(centre: (x: Double, y: Double), radius: Double) {
+        dataQueue.async { self.pendingStart = (centre, radius) }
+    }
+
+    func stopTracking() {
+        dataQueue.async {
+            self.pendingStart = nil
+            self.tracker.stop()
+        }
+    }
+
+    private var pendingStart: (centre: (x: Double, y: Double), radius: Double)?   // dataQueue
+
+    private func configureAndRun() -> Setup {
+        if configured {
+            if !session.isRunning { session.startRunning() }
+            return .ready(info)
+        }
+        guard #available(iOS 16.0, *),
+              let device = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) else {
+            return .unsupported
+        }
+        let full = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let candidates = device.formats.filter { f in
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return CMFormatDescriptionGetMediaSubType(f.formatDescription) == full && d.width == 1920 && d.height == 1440
+                && !f.supportedDepthDataFormats.isEmpty
+        }
+        guard let format = candidates.first(where: { !$0.isVideoBinned }) ?? candidates.first else {
+            return .failed("no 1920x1440 camera format with depth")
+        }
+        let depthFormats = format.supportedDepthDataFormats.filter { d in
+            let t = CMFormatDescriptionGetMediaSubType(d.formatDescription)
+            return t == kCVPixelFormatType_DepthFloat32 || t == kCVPixelFormatType_DepthFloat16
+        }
+        guard let depthFormat = depthFormats.max(by: {
+            CMVideoFormatDescriptionGetDimensions($0.formatDescription).width
+                < CMVideoFormatDescriptionGetDimensions($1.formatDescription).width
+        }) else {
+            return .failed("no Float16/32 depth format")
+        }
+
+        session.beginConfiguration()
+        session.sessionPreset = .inputPriority
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input) else { throw DepthBundleError("cannot add the camera input") }
+            session.addInput(input)
+            for output in [photoOutput, videoOutput, depthOutput] as [AVCaptureOutput] {
+                guard session.canAddOutput(output) else { throw DepthBundleError("cannot add \(type(of: output))") }
+                session.addOutput(output)
+            }
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            device.activeDepthDataFormat = depthFormat
+            device.unlockForConfiguration()
+        } catch {
+            session.commitConfiguration()
+            return .failed(error.localizedDescription)
+        }
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: full]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        depthOutput.isFilteringEnabled = false
+        depthOutput.alwaysDiscardsLateDepthData = true
+        if let connection = videoOutput.connection(with: .video), connection.isCameraIntrinsicMatrixDeliverySupported {
+            connection.isCameraIntrinsicMatrixDeliveryEnabled = true
+        }
+        photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
+        photoOutput.maxPhotoQualityPrioritization = .balanced
+        // The smallest photo at least as wide as the stream: the jpg is 720x720 anyway.
+        let photoDims = format.supportedMaxPhotoDimensions
+            .filter { $0.width >= 1920 }
+            .min { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
+        if let photoDims { photoOutput.maxPhotoDimensions = photoDims }
+        let formats = photoOutput.availablePhotoPixelFormatTypes
+        if formats.contains(full) {
+            photoFormat = full
+        } else if formats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+            photoFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        } else {
+            session.commitConfiguration()
+            return .failed("no 420 photo format")
+        }
+        session.commitConfiguration()
+        guard photoOutput.isDepthDataDeliveryEnabled else { return .failed("photos without depth on this camera") }
+
+        let sync = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOutput, depthOutput])
+        sync.setDelegate(self, queue: dataQueue)
+        synchronizer = sync
+        let vd = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+        let dd = CMVideoFormatDescriptionGetDimensions(depthFormat.formatDescription)
+        let pd = photoOutput.maxPhotoDimensions
+        info = [
+            "video_format": "\(vd.width)x\(vd.height) 420f",
+            "video_binned": format.isVideoBinned,
+            "stream_depth_format": "\(dd.width)x\(dd.height) "
+                + AVFDepthCamera.fourCC(CMFormatDescriptionGetMediaSubType(depthFormat.formatDescription)),
+            "stream_depth_filtered": false,
+            "photo_max_dimensions": [Int(pd.width), Int(pd.height)],
+            "photo_pixel_format": AVFDepthCamera.fourCC(photoFormat),
+            "photo_quality_prioritization": "balanced",
+        ]
+        configured = true
+        session.startRunning()
+        return .ready(info)
+    }
+
+    // MARK: Photos
+
+    func takePhoto() {
+        sessionQueue.async {
+            guard self.configured else { return }
+            let settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: self.photoFormat])
+            settings.isDepthDataDeliveryEnabled = self.photoOutput.isDepthDataDeliveryEnabled
+            settings.isDepthDataFiltered = false
+            if #available(iOS 16.0, *) { settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions }
+            settings.photoQualityPrioritization = .balanced
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let shot = AVFDepthCamera.convert(photo, error: error)
+        DispatchQueue.main.async { [weak self] in self?.onPhoto?(shot) }
+    }
+
+    private static func convert(_ photo: AVCapturePhoto, error: Error?) -> AVFPhotoShot {
+        var shot = AVFPhotoShot()
+        if let error {
+            shot.problem = "photo failed: \(error.localizedDescription)"
+            return shot
+        }
+        guard let pb = photo.pixelBuffer else {
+            shot.problem = "the photo has no image buffer"
+            return shot
+        }
+        shot.planes = capturedPlanes(pb)
+        guard let raw = photo.depthData else { return shot }   // the burst reports the missing depth
+        let depth = raw.depthDataType == kCVPixelFormatType_DepthFloat32
+            ? raw : raw.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        guard let packed = packPixelBuffer(depth.depthDataMap, plane: nil, bytesPerPixel: 4) else {
+            shot.problem = "could not read the photo depth"
+            return shot
+        }
+        guard let calibration = raw.cameraCalibrationData else {
+            shot.problem = "the photo depth has no calibration"
+            return shot
+        }
+        let ref = calibration.intrinsicMatrixReferenceDimensions
+        let size = (cols: CVPixelBufferGetWidth(pb), rows: CVPixelBufferGetHeight(pb))
+        let reference = DepthBundleWriter.matrixRows(calibration.intrinsicMatrix)
+        do {
+            let k = try DepthBundleWriter.scaleIntrinsics(reference, reference: (cols: Int(ref.width), rows: Int(ref.height)),
+                                                          to: size)
+            shot.depth = DepthBundleFrame(depth: packed.data, confidence: nil, rows: packed.rows, cols: packed.cols,
+                                          timestamp: photo.timestamp.seconds, intrinsics: k,
+                                          cameraToWorld: DepthBundleFrame.noPose, trackingState: nil)
+        } catch {
+            shot.problem = error.localizedDescription
+            return shot
+        }
+        let centre = calibration.lensDistortionCenter
+        shot.info = [
+            "depth_data_accuracy": raw.depthDataAccuracy == .absolute ? "absolute" : "relative",
+            "depth_data_quality": raw.depthDataQuality == .high ? "high" : "low",
+            "depth_filtered": raw.isDepthDataFiltered,
+            "depth_original_type": fourCC(raw.depthDataType),
+            "intrinsic_reference_size": [Int(ref.width), Int(ref.height)],
+            "intrinsic_matrix_reference": reference,
+            "lens_distortion_center": [Double(centre.x), Double(centre.y)],
+            "pixel_size_mm": Double(calibration.pixelSize),
+        ]
+        return shot
+    }
+
+    // MARK: Stream
+
+    func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
+                                didOutput collection: AVCaptureSynchronizedDataCollection) {
+        guard let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+              !video.sampleBufferWasDropped,
+              let image = CMSampleBufferGetImageBuffer(video.sampleBuffer) else { return }
+        var depth: DepthBundleFrame?
+        var depthView: CVPixelBuffer?
+        if let synced = collection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
+           !synced.depthDataWasDropped {
+            (depth, depthView) = AVFDepthCamera.streamDepth(synced.depthData, timestamp: synced.timestamp.seconds,
+                                                            image: image, sample: video.sampleBuffer)
+        }
+        // The tracker sees every frame, even ones the main queue is too busy for.
+        if let start = pendingStart {
+            pendingStart = nil
+            tracker.start(centre: start.centre, radius: start.radius,
+                          imageRows: CVPixelBufferGetHeight(image), imageCols: CVPixelBufferGetWidth(image))
+        }
+        let tracked = tracker.isTracking
+        let circle = tracked ? tracker.track(image) : nil
+        guard !frameInFlight else { return }
+        frameInFlight = true
+        let frame = AVFStreamFrame(image: image, imageTimestamp: video.timestamp.seconds, depth: depth,
+                                   depthView: depthView, circle: circle, tracked: tracked)
+        DispatchQueue.main.async { [weak self] in
+            self?.onFrame?(frame)
+            self?.dataQueue.async { self?.frameInFlight = false }
+        }
+    }
+
+    private static func streamDepth(_ data: AVDepthData, timestamp: Double, image: CVPixelBuffer,
+                                    sample: CMSampleBuffer) -> (DepthBundleFrame?, CVPixelBuffer?) {
+        let depth = data.depthDataType == kCVPixelFormatType_DepthFloat32
+            ? data : data.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
+        guard let packed = packPixelBuffer(depth.depthDataMap, plane: nil, bytesPerPixel: 4) else { return (nil, nil) }
+        let view = metalDepthBuffer(packed)
+        let size = (cols: CVPixelBufferGetWidth(image), rows: CVPixelBufferGetHeight(image))
+        var k: [[Double]]?
+        if let calibration = data.cameraCalibrationData {
+            let ref = calibration.intrinsicMatrixReferenceDimensions
+            k = try? DepthBundleWriter.scaleIntrinsics(DepthBundleWriter.matrixRows(calibration.intrinsicMatrix),
+                                                       reference: (cols: Int(ref.width), rows: Int(ref.height)), to: size)
+        } else if let attached = CMGetAttachment(sample, key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+                                                 attachmentModeOut: nil) as? Data,
+                  attached.count >= MemoryLayout<matrix_float3x3>.size {
+            // Intrinsics of the video buffer as delivered.
+            k = DepthBundleWriter.matrixRows(attached.withUnsafeBytes { $0.loadUnaligned(as: matrix_float3x3.self) })
+        }
+        guard let k else { return (nil, view) }
+        let frame = DepthBundleFrame(depth: packed.data, confidence: nil, rows: packed.rows, cols: packed.cols,
+                                     timestamp: timestamp, intrinsics: k, cameraToWorld: DepthBundleFrame.noPose,
+                                     trackingState: nil)
+        return (frame, view)
+    }
+
+    /// IOSurface-backed Float32 copy of the depth, which Metal can read as a texture.
+    private static func metalDepthBuffer(_ packed: (data: Data, rows: Int, cols: Int)) -> CVPixelBuffer? {
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferMetalCompatibilityKey as String: true,
+                                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, packed.cols, packed.rows, kCVPixelFormatType_DepthFloat32,
+                                  attrs as CFDictionary, &pb) == kCVReturnSuccess, let pb else { return nil }
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(pb), n = packed.cols * 4
+        packed.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let src = raw.baseAddress else { return }
+            for y in 0..<packed.rows { memcpy(base + y * rowBytes, src + y * n, n) }
+        }
+        return pb
     }
 }

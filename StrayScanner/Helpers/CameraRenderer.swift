@@ -54,6 +54,23 @@ class CameraRenderer {
         }
     }
 
+    /// AVF mode: the camera image (bi-planar 420f, landscape as captured) and a Float32 depth buffer
+    /// for the depth view.
+    func render(image: CVPixelBuffer, depth: CVPixelBuffer?) {
+        switch renderMode {
+        case .depth:
+            guard let depth, let texture = createTexture(fromPixelBuffer: depth, pixelFormat: .r32Float, planeIndex: 0) else { return }
+            depthTexture = texture
+            renderDepth()
+        case .rgb:
+            guard let y = createTexture(fromPixelBuffer: image, pixelFormat: .r8Unorm, planeIndex: 0),
+                  let cbcr = createTexture(fromPixelBuffer: image, pixelFormat: .rg8Unorm, planeIndex: 1) else { return }
+            rgbTextureY = y
+            rgbTextureCbCr = cbcr
+            renderRGB()
+        }
+    }
+
     private func renderRGB() {
         guard let drawable = rgbLayer.nextDrawable() else { return }
         let renderPassDescriptor = MTLRenderPassDescriptor()
@@ -172,8 +189,9 @@ class CameraRenderer {
 
     private func createTexture(fromPixelBuffer pixelBuffer: CVPixelBuffer, pixelFormat: MTLPixelFormat, planeIndex: Int) -> MTLTexture? {
         var mtlTexture: MTLTexture? = nil
-        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, planeIndex)
-        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex)
+        let planar = CVPixelBufferIsPlanar(pixelBuffer)
+        let width = planar ? CVPixelBufferGetWidthOfPlane(pixelBuffer, planeIndex) : CVPixelBufferGetWidth(pixelBuffer)
+        let height = planar ? CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex) : CVPixelBufferGetHeight(pixelBuffer)
 
         var texture: CVMetalTexture? = nil
         let status = CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, pixelBuffer, nil, pixelFormat, width, height, planeIndex, &texture)

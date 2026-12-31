@@ -338,6 +338,132 @@ jobs:
                   check(r.frames.count == 15 && r.photoIndex == 7, "synthetic wound capture written (\(zip.count) bytes)")
               } catch { check(false, "synthetic capture: \(error)") }
           } else { check(false, "synthetic capture did not finish") }
+
+          // AVF mode: intrinsics scaling, photo bursts, frames without pose/confidence/tracking, and the
+          // pose-free close-up tracker with its stop rules.
+          let K4032: [[Double]] = [[2800, 0, 2015.5], [0, 2800, 1511.5], [0, 0, 1]]
+          if let ks = try? DepthBundleWriter.scaleIntrinsics(K4032, reference: (cols: 4032, rows: 3024), to: (cols: 768, rows: 576)) {
+              check(abs(ks[0][0] - 2800.0 * 768 / 4032) < 1e-9 && abs(ks[1][1] - 2800.0 * 576 / 3024) < 1e-9
+                    && abs(ks[0][2] - 383.5) < 1e-9 && abs(ks[1][2] - 287.5) < 1e-9 && ks[2] == [0, 0, 1],
+                    "intrinsics scaled with the pixel-centre rule \(ks)")
+          } else { check(false, "scaleIntrinsics") }
+          check((try? DepthBundleWriter.scaleIntrinsics([[1, 0], [0, 1]], reference: (cols: 1, rows: 1), to: (cols: 2, rows: 2))) == nil,
+                "a malformed matrix is refused")
+
+          var pburst = PhotoBurst<Int>()
+          check(pburst.start(count: 3) && !pburst.start(count: 3), "second burst during a burst refused")
+          var burstEvents: [String] = []
+          var burstPhotoCalls = 0
+          for i in 0..<3 {
+              switch pburst.add(SyntheticCapture.avfPhoto.depthFrame(i), photo: { () -> Int? in burstPhotoCalls += 1; return 7 }) {
+              case .next(let taken, let of): burstEvents.append("next \(taken)/\(of)")
+              case .finished(let fr, let pi, let ph): burstEvents.append("finished \(fr.count) \(pi) \(ph)")
+              default: burstEvents.append("other")
+              }
+          }
+          check(burstEvents == ["next 1/3", "next 2/3", "finished 3 0 7"] && burstPhotoCalls == 1 && !pburst.isCapturing,
+                "burst of 3 photos, photo image taken once \(burstEvents)")
+          _ = pburst.start(count: 2)
+          if case .failed(let why) = pburst.add(nil, photo: { 1 }) {
+              check(!pburst.isCapturing && why.contains("without depth"), "a photo without depth fails the burst (\(why))")
+          } else { check(false, "a photo without depth fails the burst") }
+          _ = pburst.start(count: 2)
+          _ = pburst.add(SyntheticCapture.avfPhoto.depthFrame(0), photo: { 1 })
+          if case .failed = pburst.add(SyntheticCapture.avfStream.depthFrame(1), photo: { 1 }) {
+              check(!pburst.isCapturing, "a depth size change fails the burst")
+          } else { check(false, "a depth size change fails the burst") }
+
+          let avs = SyntheticCapture.avfStream
+          let aCentre = avs.woundCentre(at: avs.distance)
+          let aEdge = (x: aCentre.x + avs.radius / avs.distance * avs.fx, y: aCentre.y)
+          var aMark = avs.depthFrame(0)
+          check(aMark.confidence == nil && aMark.trackingState == nil && aMark.rows == 240 && aMark.cols == 320,
+                "AVF stream frame: 320x240, no confidence, no tracking state")
+          check(CloseupTarget.mark(frame: aMark, imageRows: 1440, imageCols: 1920, centre: aCentre, edge: aEdge) == nil,
+                "a frame without a pose is not marked as it is")
+          aMark.cameraToWorld = DepthBundleFrame.identityPose
+          var avfCloseup: CloseupRecording?
+          if let t = CloseupTarget.mark(frame: aMark, imageRows: 1440, imageCols: 1920, centre: aCentre, edge: aEdge) {
+              let zc = avs.distance + avs.recessDepth
+              check(abs(t.radius - avs.radius * zc / avs.distance) < 4e-4 && abs(t.centre.z + zc) < 5e-4,
+                    "pose-free mark in camera axes: radius \(t.radius), centre \(t.centre)")
+              var ct = CircleCloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var ctStop: Int?
+              for k in 0..<200 {
+                  let d = max(0.12, 0.25 - 0.13 * Double(k) / 40)
+                  let u = ct.add(avs.approachFrame(10 + 2 * k, at: d), circle: avs.woundCentre(at: d))
+                  if k == 20 {
+                      let wantR = avs.fx * t.radius / (d + avs.recessDepth)
+                      let ax = avs.offsetX / d, ay = avs.offsetY / d
+                      let wantD = (d + avs.recessDepth) * (1 + ax * ax + ay * ay).squareRoot()
+                      if let r = u.radiusImage, let dist = u.distance {
+                          check(abs(r - wantR) < 1.5 && abs(dist - wantD) < 1e-3 && u.inView && !u.close,
+                                "circle scale from depth at \(d) m: r \(r) px (want \(wantR)), \(dist) m (want \(wantD))")
+                      } else { check(false, "pose-free tracker update at k = 20") }
+                  }
+                  if let s = u.stop {
+                      check(s == .coverage, "pose-free approach stops on coverage (\(s), k = \(k), coverage \(u.coverage))")
+                      ctStop = k
+                      break
+                  }
+              }
+              print("pose-free approach: stopped at \(String(describing: ctStop)), \(ct.frames.count) frames, min distance \(ct.minDistance)")
+              check(ctStop != nil && ct.coverage >= 0.98 && ct.minDistance <= 0.15 && ct.circles.count == ct.frames.count,
+                    "pose-free approach covered the disc (\(ct.coverage), \(ct.minDistance) m, \(ct.offsets.count) cells)")
+              avfCloseup = CloseupRecording(frames: ct.frames, target: t, stopReason: ct.stop?.rawValue ?? "none",
+                                            coverage: ct.coverage, minDistance: ct.minDistance,
+                                            settings: ct.settings.asDictionary, tracking: "vision", circles: ct.circles,
+                                            world: "camera axes of the marking frame")
+
+              var gone = CircleCloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var goneAt: Int?
+              for k in 0..<30 {
+                  if let s = gone.add(avs.approachFrame(500 + 2 * k, at: 0.2), circle: k < 3 ? avs.woundCentre(at: 0.2) : nil).stop {
+                      check(s == .trackingLost, "lost circle stops as tracking_lost (\(s))"); goneAt = k; break
+                  }
+              }
+              check(goneAt == 12, "tracking lost after 10 frames without the circle (\(String(describing: goneAt)))")
+
+              var dark = CircleCloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var darkAt: Int?
+              for k in 0..<30 {
+                  var f = avs.approachFrame(600 + 2 * k, at: 0.14)
+                  if k > 0 { f.depth = Data(count: f.depth.count) }
+                  if let s = dark.add(f, circle: avs.woundCentre(at: 0.14)).stop {
+                      check(s == .depthLost, "no depth close up stops as depth_lost (\(s))"); darkAt = k; break
+                  }
+              }
+              check(darkAt == 10 && dark.coverage == 0, "depth lost after 10 frames without depth (\(String(describing: darkAt)))")
+
+              var far = CircleCloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var farAt: Int?
+              for k in 0..<400 {
+                  if let s = far.add(avs.approachFrame(700 + 3 * k, at: 0.25), circle: avs.woundCentre(at: 0.25)).stop {
+                      check(s == .timeLimit, "far away stops on time (\(s))"); farAt = k; break
+                  }
+              }
+              check(farAt == 160, "pose-free time limit after 8 s (\(String(describing: farAt)))")
+          } else { check(false, "pose-free marking of the synthetic wound") }
+
+          // AVF-mode synthetic capture (5 photos of 768x576 depth + pose-free close-up), for the pipeline check.
+          do {
+              let ap = SyntheticCapture.avfPhoto
+              let aFrames = (0..<5).map { ap.depthFrame(50 + $0) }
+              let ag = PhotoGeometry(sourceRows: 1440, sourceCols: 1920, outSize: 720)
+              let aRGBA = DepthBundleWriter.renderPhoto(luma: ap.imagePlanes().luma, chroma: ap.imagePlanes().chroma,
+                                                        chromaCols: 960, geometry: ag, videoRange: false)
+              let aJPEG = DepthBundleWriter.jpeg(rgba: aRGBA, size: 720)!
+              let source = CaptureSource(captureAPI: "AVFoundation", depthSource: "builtInLiDARDepthCamera.photo.unfiltered",
+                                         photoSource: "AVCapturePhoto.pixelBuffer")
+              let zip = try DepthBundleWriter.makeBundle(frames: aFrames, photoIndex: 0, geometry: ag,
+                                                         device: ["model_identifier": "ci-avf"],
+                                                         extra: ["closeup_step": avfCloseup == nil ? "failed" : "recorded",
+                                                                 "depth_mode": "avf"],
+                                                         source: source, photo: (name: "synthetic_avf.jpg", jpeg: aJPEG),
+                                                         closeup: avfCloseup)
+              try zip.write(to: URL(fileURLWithPath: CommandLine.arguments[5]))
+              check(true, "AVF-mode synthetic capture written (\(zip.count) bytes)")
+          } catch { check(false, "AVF-mode synthetic capture: \(error)") }
           exit(failures == 0 ? 0 : 1)
           SWIFT
           cat > /tmp/dbx/check.py <<'PY'
@@ -393,6 +519,7 @@ jobs:
               assert sm["closeup_step"] == "recorded" and len(sm["frames"]) == 15
               c = sm["closeup"]
               assert c["stop_reason"] == "coverage" and c["video"] is None and c["depth_size"] == [192, 256], c["stop_reason"]
+              assert c["tracking"] == "arkit_pose" and "circle_image" not in c["frames"][0]
               t = c["target"]
               assert abs(t["radius_m"] - 0.012 * 0.253 / 0.25) < 3e-4, t
               assert abs(t["centre_world"][2] + 0.253) < 5e-4 and t["normal_world"][2] > 0.98, t
@@ -407,12 +534,35 @@ jobs:
                   zs.append(f["camera_to_world"][2][3])
               assert zs == sorted(zs, reverse=True) and zs[-1] < -0.1, zs
               print("synthetic close-up OK:", len(c["frames"]), "frames, coverage", c["coverage"], "min distance", c["min_distance_m"])
+          if len(sys.argv) > 4:
+              a = zipfile.ZipFile(sys.argv[4])
+              assert a.testzip() is None, "AVF zip CRC error"
+              am = json.loads(a.read("meta.json"))
+              assert am["capture_api"] == "AVFoundation" and am["depth_source"] == "builtInLiDARDepthCamera.photo.unfiltered"
+              assert am["photo"]["source"] == "AVCapturePhoto.pixelBuffer" and am["photo"]["frame_index"] == 0
+              assert am["depth_size"] == [576, 768] and am["depth_mode"] == "avf" and len(am["frames"]) == 5
+              for f in am["frames"]:
+                  assert f["camera_to_world"] is None and f["tracking_state"] is None and f["confidence"] is None, f
+                  d = np.load(io.BytesIO(a.read(f["depth"])), allow_pickle=False)
+                  assert d.dtype == np.float32 and d.shape == (576, 768)
+              g = am["guidance"]
+              assert g["all_tracking_normal"] is None and "high_confidence_share" not in g and abs(g["valid_share"] - 1) < 1e-9, g
+              assert "burst_max_translation_mm" not in g and abs(g["distance_m"] - 0.25) < 0.002, g
+              c = am["closeup"]
+              assert c["tracking"] == "vision" and c["stop_reason"] == "coverage" and c["depth_size"] == [240, 320], c["stop_reason"]
+              assert c["settings"]["tracking_lost_frames"] == 10 and c["world"].startswith("camera axes")
+              for i, f in enumerate(c["frames"]):
+                  assert f["camera_to_world"] is None and f["confidence"] is None and f["tracking_state"] is None
+                  assert len(f["circle_image"]) == 3
+                  d = np.load(io.BytesIO(a.read(f["depth"])), allow_pickle=False)
+                  assert d.shape == (240, 320)
+              print("AVF synthetic capture OK:", len(c["frames"]), "close-up frames, coverage", c["coverage"])
           PY
           swiftc -O /tmp/dbx/core.swift /tmp/dbx/main.swift -o /tmp/dbx/test
-          /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic.jpg
+          /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic.jpg /tmp/dbx/synthetic_avf_depth.zip
           python3 -m venv /tmp/dbx/venv
           /tmp/dbx/venv/bin/pip install -q numpy pillow
-          /tmp/dbx/venv/bin/python /tmp/dbx/check.py /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip
+          /tmp/dbx/venv/bin/python /tmp/dbx/check.py /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic_avf_depth.zip
 
       - name: Build (unsigned)
         run: |
@@ -436,7 +586,7 @@ jobs:
           name: 3d_exporter-ipa
           path: 3d_exporter.ipa
 
-      - name: Simulator test (capture screen, unsupported-device path, synthetic capture and close-up)
+      - name: Simulator test (capture screen, unsupported-device path, synthetic captures and close-ups, ARKit and AVF modes)
         run: |
           UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
