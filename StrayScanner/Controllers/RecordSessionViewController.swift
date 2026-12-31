@@ -1192,7 +1192,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         stage = .marking
         if rgbView.isHidden { viewTapped() }     // mark on the camera image, not the depth view
         overlay.showMarking()
-        fpsButton.setTitle("Skip", for: .normal)
+        setButtonTitle("Skip")
         fpsButton.isHidden = false
         showStatus("Tap wound centre,\ndrag to its edge", seconds: 600)
     }
@@ -1210,6 +1210,14 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     private var viewPointsPerImagePixel: CGFloat { overlay.bounds.width / CGFloat(imageRows) }
+
+    /// Without the system button's title fade, which left it blank right after being shown.
+    private func setButtonTitle(_ title: String) {
+        UIView.performWithoutAnimation {
+            fpsButton.setTitle(title, for: .normal)
+            fpsButton.layoutIfNeeded()
+        }
+    }
 
     private func overlayMarked(centre: CGPoint, edge: CGPoint) {
         markTarget(centre: imagePoint(centre), edge: imagePoint(edge))
@@ -1232,7 +1240,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         closeupARFrames = 0
         videoUnavailable = false
         stage = .closeup
-        fpsButton.setTitle("Done", for: .normal)
+        setButtonTitle("Done")
         overlay.showTracking(centre: viewPoint(target.centreImage),
                              radius: CGFloat(target.radiusImage) * viewPointsPerImagePixel, progress: 0)
         showStatus("Move slowly toward\nthe circle", seconds: 600)
@@ -1359,9 +1367,9 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                                                    closeup: closeup)
         // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
         let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
-        var name = "\(id) (\(capture.frames.count) frames"
-        if let closeup { name += " + \(closeup.frames.count) close-up" }
-        return SavedCapture(name: name + ")", place: place)
+        // Short enough for the two-line status label on a phone.
+        let counts = closeup.map { "\(capture.frames.count) + \($0.frames.count) close-up" } ?? "\(capture.frames.count) frames"
+        return SavedCapture(name: "\(id) (\(counts))", place: place)
     }
 
     private func captureWritten(_ result: Result<SavedCapture, Error>) {

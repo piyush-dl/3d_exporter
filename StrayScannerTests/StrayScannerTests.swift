@@ -175,7 +175,7 @@ final class ExporterSimulatorTests: XCTestCase {
         files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
         snapshot(window, "3_after_synthetic_capture")
         XCTAssertTrue(status.contains("Saved #1"), "status label: \(status)")
-        XCTAssertTrue(status.contains("15 frames + "), "status label: \(status)")
+        XCTAssertTrue(status.contains("(15 + "), "status label: \(status)")
         XCTAssertTrue(status.contains("close-up"), "status label: \(status)")
         XCTAssertEqual(files.filter { $0.pathExtension == "jpg" }.count, 1, "\(files)")
         XCTAssertEqual(files.filter { $0.lastPathComponent.hasSuffix("_depth.zip") }.count, 1, "\(files)")
@@ -217,6 +217,7 @@ final class ExporterSimulatorTests: XCTestCase {
         status = syntheticCapture(controller, firstFrame: 300, alreadyRequested: true, until: "Saved #2")
         XCTAssertTrue(status.contains("Saved #2 to OneDrive_test"), "status label: \(status)")
         XCTAssertFalse(status.contains("close-up"), "status label: \(status)")
+        XCTAssertTrue(status.contains("(15 frames)"), "status label: \(status)")
         let inChosen = listing(chosen)
         XCTAssertEqual(inChosen.filter { $0.hasSuffix(".jpg") }.count, 1, "\(inChosen)")
         XCTAssertEqual(inChosen.filter { $0.hasSuffix("_depth.zip") }.count, 1, "\(inChosen)")
