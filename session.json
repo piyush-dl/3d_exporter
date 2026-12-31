@@ -5,8 +5,12 @@
  "started": "2026-12-31T06:59:17Z",
  "ends_by": "2026-12-31T12:29:16Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-31T06:59:17Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "34ece5e82715ded271824fab4d62a762f388f1d9",
+ "updated": "2026-12-31T06:59:39Z",
+ "subject": "Guide: the PC agent leads on the PC and iPhone (see comms 0002)",
+ "dir": "runs/001_34ece5e",
+ "ok": null,
+ "steps": null
 }
