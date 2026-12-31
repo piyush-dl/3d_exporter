@@ -445,6 +445,39 @@ jobs:
               check(farAt == 160, "pose-free time limit after 8 s (\(String(describing: farAt)))")
           } else { check(false, "pose-free marking of the synthetic wound") }
 
+          // ARKit reference pass: every 6th frame kept, every 2nd frame to the video, 12 s or 150 frames.
+          let refSynth = SyntheticCapture()
+          var rp = ReferencePass()
+          var rpStop: ReferencePass.Stop?
+          var rpVideo = 0
+          var rpAt = -1
+          for k in 0..<1000 {
+              rpStop = rp.add(refSynth.approachFrame(3000 + k, at: 0.25 - 0.10 * Double(k) / 720))
+              if rp.lastTakesVideo { rpVideo += 1 }
+              if rpStop != nil { rpAt = k; break }
+          }
+          check(rpStop == .timeLimit && rpAt == 720 && rp.frames.count == 121 && rpVideo == 361 && rp.normalFrames == 121
+                && abs(rp.seconds - 12) < 1e-9,
+                "reference pass stops at 12 s with 121 frames and 361 video frames (\(String(describing: rpStop)) at \(rpAt), \(rp.frames.count), \(rpVideo))")
+          var rpShort = ReferencePass(settings: ReferencePass.Settings(depthStep: 1, videoStep: 2, maxSeconds: 12, maxFrames: 5))
+          var shortStop: ReferencePass.Stop?
+          for k in 0..<10 { shortStop = rpShort.add(refSynth.depthFrame(k)); if shortStop != nil { break } }
+          check(shortStop == .frameLimit && rpShort.frames.count == 5, "reference pass frame limit")
+          let avfReference = ReferenceRecording(frames: rp.frames, stopReason: rpStop?.rawValue ?? "none", seconds: rp.seconds,
+                                                imageSize: [1440, 1920], settings: rp.settings.asDictionary)
+          let refMeta = DepthBundleWriter.referenceMeta(avfReference)
+          check(refMeta["stop_reason"] as? String == "time_limit" && refMeta["normal_frames"] as? Int == 121
+                && refMeta["all_tracking_normal"] as? Bool == true && refMeta["video"] is NSNull
+                && (refMeta["depth_size"] as? [Int]) == [192, 256],
+                "reference meta: stop reason, tracking, depth size, no video")
+          if (try? DepthBundleWriter.makeBundle(frames: [SyntheticCapture.avfPhoto.depthFrame(0)], photoIndex: 0,
+                                               geometry: PhotoGeometry(sourceRows: 1440, sourceCols: 1920, outSize: 720),
+                                               device: [:],
+                                               reference: ReferenceRecording(frames: [], stopReason: "x", seconds: 0,
+                                                                             imageSize: [1440, 1920], settings: [:]))) != nil {
+              check(false, "an empty reference pass is refused")
+          } else { check(true, "an empty reference pass is refused") }
+
           // AVF-mode synthetic capture (5 photos of 768x576 depth + pose-free close-up), for the pipeline check.
           do {
               let ap = SyntheticCapture.avfPhoto
@@ -458,9 +491,9 @@ jobs:
               let zip = try DepthBundleWriter.makeBundle(frames: aFrames, photoIndex: 0, geometry: ag,
                                                          device: ["model_identifier": "ci-avf"],
                                                          extra: ["closeup_step": avfCloseup == nil ? "failed" : "recorded",
-                                                                 "depth_mode": "avf"],
+                                                                 "depth_mode": "avf", "arkit_reference_step": "recorded"],
                                                          source: source, photo: (name: "synthetic_avf.jpg", jpeg: aJPEG),
-                                                         closeup: avfCloseup)
+                                                         closeup: avfCloseup, reference: avfReference)
               try zip.write(to: URL(fileURLWithPath: CommandLine.arguments[5]))
               check(true, "AVF-mode synthetic capture written (\(zip.count) bytes)")
           } catch { check(false, "AVF-mode synthetic capture: \(error)") }
@@ -520,6 +553,7 @@ jobs:
               c = sm["closeup"]
               assert c["stop_reason"] == "coverage" and c["video"] is None and c["depth_size"] == [192, 256], c["stop_reason"]
               assert c["tracking"] == "arkit_pose" and "circle_image" not in c["frames"][0]
+              assert "arkit_reference" not in sm and "arkit_reference_step" not in sm
               t = c["target"]
               assert abs(t["radius_m"] - 0.012 * 0.253 / 0.25) < 3e-4, t
               assert abs(t["centre_world"][2] + 0.253) < 5e-4 and t["normal_world"][2] > 0.98, t
@@ -558,6 +592,20 @@ jobs:
                   d = np.load(io.BytesIO(a.read(f["depth"])), allow_pickle=False)
                   assert d.shape == (240, 320)
               print("AVF synthetic capture OK:", len(c["frames"]), "close-up frames, coverage", c["coverage"])
+              assert am["arkit_reference_step"] == "recorded"
+              r = am["arkit_reference"]
+              assert r["capture_api"] == "ARKit" and r["depth_source"] == "sceneDepth" and r["stop_reason"] == "time_limit", r["stop_reason"]
+              assert r["depth_size"] == [192, 256] and r["image_size"] == [1440, 1920] and r["video"] is None
+              assert r["all_tracking_normal"] is True and r["normal_frames"] == 121 and len(r["frames"]) == 121
+              assert r["settings"] == {"depth_step": 6, "video_step": 2, "max_seconds": 12, "max_frames": 150}, r["settings"]
+              for i, f in enumerate(r["frames"]):
+                  assert f["depth"] == "arkit_reference/depth/%03d.npy" % i and f["confidence"] == "arkit_reference/confidence/%03d.npy" % i
+                  M = np.array(f["camera_to_world"])
+                  assert M.shape == (4, 4) and np.allclose(M[3], [0, 0, 0, 1]) and f["tracking_state"] == "normal"
+                  d = np.load(io.BytesIO(a.read(f["depth"])), allow_pickle=False)
+                  cf = np.load(io.BytesIO(a.read(f["confidence"])), allow_pickle=False)
+                  assert d.shape == (192, 256) and d.dtype == np.float32 and cf.shape == (192, 256) and cf.dtype == np.uint8
+              print("AVF synthetic ARKit reference OK:", len(r["frames"]), "frames over", r["seconds"], "s")
           PY
           swiftc -O /tmp/dbx/core.swift /tmp/dbx/main.swift -o /tmp/dbx/test
           /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic.jpg /tmp/dbx/synthetic_avf_depth.zip

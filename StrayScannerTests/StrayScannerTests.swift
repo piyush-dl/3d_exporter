@@ -275,10 +275,12 @@ final class ExporterSimulatorTests: XCTestCase {
     func testAVFModeSyntheticCapture() throws {
         CaptureStorage.useAppFolder()
         CloseupSetting.enabled = true
+        ReferencePassSetting.enabled = true
         DepthSourceSetting.current = .avf
         defer {
             DepthSourceSetting.current = .arkit
             CloseupSetting.enabled = true
+            ReferencePassSetting.enabled = true
             CaptureStorage.useAppFolder()
         }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -287,6 +289,7 @@ final class ExporterSimulatorTests: XCTestCase {
                                                      bundle: Bundle(for: RecordSessionViewController.self))
         var dismissed = false
         controller.setDismissFunction { dismissed = true }
+        controller.simulatedReferencePass = true
         window.rootViewController = controller
         window.makeKeyAndVisible()
         wait(2)
@@ -340,12 +343,31 @@ final class ExporterSimulatorTests: XCTestCase {
                 wait(0.3)
                 snapshot(window, "9_avf_closeup")
             }
+            if self.status(controller).contains("Sav") || self.status(controller).contains("ARKit") { break }
+        }
+
+        // ARKit reference pass: synthetic posed ARKit frames at 60 fps, moving 25 cm to 15 cm, until
+        // the 12 s limit (every 6th frame kept: 121 frames).
+        status = waitForStatus(controller, "ARKit reference", seconds: 10)
+        XCTAssertTrue(status.contains("ARKit reference"), "status label: \(status)")
+        XCTAssertNotNil(views(UIButton.self, in: controller.view).first { !$0.isHidden && $0.title(for: .normal) == "Done" },
+                        "Done button shown during the reference pass")
+        let ar = SyntheticCapture()
+        for k in 0..<900 {
+            let d = 0.25 - 0.10 * Double(k) / 720
+            controller.processReference(ar.approachFrame(3000 + k, at: d))
+            if k == 30 {
+                XCTAssertTrue(self.status(controller).contains("ARKit  ") && self.status(controller).contains("cm"),
+                              "status label: \(self.status(controller))")
+                wait(0.3)
+                snapshot(window, "9b_avf_arkit_reference")
+            }
             if self.status(controller).contains("Sav") { break }
         }
         status = waitForStatus(controller, "Saved #1")
         snapshot(window, "10_avf_saved")
-        XCTAssertTrue(status.contains("Saved #1") && status.contains("(5 + ") && status.contains("close-up"),
-                      "status label: \(status)")
+        XCTAssertTrue(status.contains("Saved #1") && status.contains("(5 + ") && status.contains("close-up")
+                      && status.contains("+ 121 ARKit"), "status label: \(status)")
         let files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
         let zipURL = try XCTUnwrap(files.first { $0.lastPathComponent.hasSuffix("_depth.zip") }, "\(files)")
         let meta = try XCTUnwrap(bundleMeta(try Data(contentsOf: zipURL)), "meta.json")
@@ -372,6 +394,19 @@ final class ExporterSimulatorTests: XCTestCase {
         XCTAssertGreaterThan(closeupFrames.count, 10)
         XCTAssertEqual((closeupFrames.first?["circle_image"] as? [Double])?.count, 3)
         XCTAssertTrue(closeupFrames.contains { $0["circle_image"] is NSNull }, "the dropout is recorded as null")
+        XCTAssertEqual(meta["arkit_reference_step"] as? String, "recorded")
+        let reference = try XCTUnwrap(meta["arkit_reference"] as? [String: Any])
+        XCTAssertEqual(reference["capture_api"] as? String, "ARKit")
+        XCTAssertEqual(reference["stop_reason"] as? String, "time_limit")
+        XCTAssertEqual(reference["depth_size"] as? [Int], [192, 256])
+        XCTAssertEqual(reference["image_size"] as? [Int], [1440, 1920])
+        XCTAssertEqual(reference["all_tracking_normal"] as? Bool, true)
+        XCTAssertEqual((reference["settings"] as? [String: Any])?["depth_step"] as? Int, 6)
+        let referenceFrames = try XCTUnwrap(reference["frames"] as? [[String: Any]])
+        XCTAssertEqual(referenceFrames.count, 121)
+        XCTAssertTrue(referenceFrames.allSatisfy { ($0["camera_to_world"] as? [[Double]])?.count == 4 },
+                      "reference frames carry ARKit poses")
+        XCTAssertEqual(referenceFrames.first?["depth"] as? String, "arkit_reference/depth/000.npy")
         for file in files {
             let target = outDir.appendingPathComponent("simulator_avf_" + file.lastPathComponent)
             try? FileManager.default.removeItem(at: target)
@@ -388,6 +423,26 @@ final class ExporterSimulatorTests: XCTestCase {
         controller.fpsButtonTapped()
         status = waitForStatus(controller, "Saved #2")
         XCTAssertTrue(status.contains("Saved #2") && status.contains("(5 photos)"), "status label: \(status)")
+
+        // Third capture: Done during the close-up, then Done during the reference pass after 13
+        // ARKit frames (3 kept).
+        XCTAssertTrue(controller.requestCapture())
+        for i in 0..<5 {
+            controller.process(photoDepth: photos.depthFrame(300 + i), photo: { photos.imagePlanes() })
+        }
+        status = waitForStatus(controller, "Tap wound", seconds: 5)
+        controller.processStream(frame: stream.depthFrame(3999), circle: nil)
+        XCTAssertTrue(controller.markTarget(centre: centre, edge: edge))
+        for k in 0..<6 {
+            controller.processStream(frame: stream.approachFrame(4000 + 2 * k, at: 0.25), circle: stream.woundCentre(at: 0.25))
+        }
+        controller.fpsButtonTapped()
+        status = waitForStatus(controller, "ARKit reference", seconds: 10)
+        XCTAssertTrue(status.contains("ARKit reference"), "status label: \(status)")
+        for k in 0..<13 { controller.processReference(ar.approachFrame(6000 + k, at: 0.25)) }
+        controller.fpsButtonTapped()
+        status = waitForStatus(controller, "Saved #3")
+        XCTAssertTrue(status.contains("Saved #3") && status.contains("+ 3 ARKit"), "status label: \(status)")
 
         // A photo without depth fails that capture and says why.
         XCTAssertTrue(controller.requestCapture())

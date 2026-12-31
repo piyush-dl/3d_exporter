@@ -23,6 +23,10 @@
 //  Settings > Depth source can switch to AVFoundation ("AVF mode"): each capture is then 5 photos with
 //  unfiltered LiDAR photo depth (no confidence or camera poses), and the close-up step follows the
 //  marked circle in the camera image (Vision) and records the synchronised 30 fps depth stream.
+//  After an AVF-mode close-up comes the ARKit reference pass (Settings can turn it off): the AVF
+//  session stops, ARKit records posed sceneDepth (every 6th frame) and an HEVC video of the same wound
+//  for up to 12 s under arkit_reference/, then AVF restarts. A PC script matches the two videos to
+//  place the AVF close-up frames in ARKit's world.
 //
 
 import Foundation
@@ -317,7 +321,8 @@ enum DepthBundleWriter {
     static func makeMeta(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
                          device: [String: Any], extra: [String: Any], created: Date,
                          source: CaptureSource = CaptureSource(),
-                         closeup: CloseupRecording? = nil) -> [String: Any] {
+                         closeup: CloseupRecording? = nil,
+                         reference: ReferenceRecording? = nil) -> [String: Any] {
         var framesMeta: [[String: Any]] = []
         for (i, f) in frames.enumerated() {
             let name = String(format: "%03d", i)
@@ -374,6 +379,7 @@ enum DepthBundleWriter {
             "guidance": guidance,
         ]
         if let closeup { meta["closeup"] = closeupMeta(closeup) }
+        if let reference { meta["arkit_reference"] = referenceMeta(reference) }
         for (k, v) in extra where meta[k] == nil { meta[k] = v }
         return meta
     }
@@ -400,11 +406,7 @@ enum DepthBundleWriter {
         }
         let t = c.target
         func vector(_ v: SIMD3<Double>) -> [Any] { [number(v.x), number(v.y), number(v.z)] }
-        var video: Any = NSNull()
-        if let v = c.video {
-            video = ["file": v.name, "size": [v.rows, v.cols], "codec": "hevc", "rotation_deg": 90,
-                     "frame_timestamps": v.timestamps.map { number($0) }] as [String: Any]
-        }
+        let video = videoMeta(c.video)
         return [
             "frames": framesMeta,
             "depth_size": c.frames.first.map { [$0.rows, $0.cols] as Any } ?? NSNull(),
@@ -426,13 +428,52 @@ enum DepthBundleWriter {
             "video": video,
         ]
     }
+    static func videoMeta(_ v: CloseupVideo?) -> Any {
+        guard let v else { return NSNull() }
+        return ["file": v.name, "size": [v.rows, v.cols], "codec": "hevc", "rotation_deg": 90,
+                "frame_timestamps": v.timestamps.map { number($0) }] as [String: Any]
+    }
+
+    static func referenceMeta(_ r: ReferenceRecording) -> [String: Any] {
+        var framesMeta: [[String: Any]] = []
+        for (i, f) in r.frames.enumerated() {
+            let name = String(format: "%03d", i)
+            framesMeta.append([
+                "index": i,
+                "depth": "arkit_reference/depth/\(name).npy",
+                "confidence": f.confidence == nil ? NSNull() as Any : "arkit_reference/confidence/\(name).npy" as Any,
+                "timestamp": number(f.timestamp),
+                "intrinsics": f.intrinsics,
+                "camera_to_world": matrixOrNull(f.cameraToWorld),
+                "tracking_state": stringOrNull(f.trackingState),
+            ])
+        }
+        let normal = r.frames.filter { $0.trackingState == "normal" }.count
+        return [
+            "purpose": "pose reference for the AVF close-up: match its video frames to these frames, then solve the AVF camera poses in this world",
+            "capture_api": "ARKit",
+            "depth_source": "sceneDepth",
+            "world": "ARKit session started after the AVF close-up (gravity-aligned, y up; origin where it started); camera axes x right, y up, z toward the viewer",
+            "frames": framesMeta,
+            "depth_size": r.frames.first.map { [$0.rows, $0.cols] as Any } ?? NSNull(),
+            "image_size": r.imageSize,
+            "stop_reason": r.stopReason,
+            "seconds": number(r.seconds),
+            "normal_frames": normal,
+            "all_tracking_normal": normal == r.frames.count,
+            "settings": r.settings,
+            "video": videoMeta(r.video),
+        ]
+    }
+
     /// The depth bundle zip: meta.json, depth/NNN.npy, confidence/NNN.npy, and the photo when given
     /// (stored at the root under its own name, so one file carries the whole capture).
     static func makeBundle(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
                            device: [String: Any], extra: [String: Any] = [:], created: Date = Date(),
                            source: CaptureSource = CaptureSource(),
                            photo: (name: String, jpeg: Data)? = nil,
-                           closeup: CloseupRecording? = nil) throws -> Data {
+                           closeup: CloseupRecording? = nil,
+                           reference: ReferenceRecording? = nil) throws -> Data {
         guard !frames.isEmpty, frames.indices.contains(photoIndex) else {
             throw DepthBundleError("no frames to write")
         }
@@ -456,13 +497,25 @@ enum DepthBundleWriter {
                 }
             }
         }
+        if let r = reference {
+            guard let first = r.frames.first else { throw DepthBundleError("the ARKit reference pass has no frames") }
+            for f in r.frames {
+                guard f.rows == first.rows, f.cols == first.cols, f.depth.count == f.rows * f.cols * 4 else {
+                    throw DepthBundleError("ARKit reference depth frames differ in size")
+                }
+                if let conf = f.confidence, conf.count != f.rows * f.cols {
+                    throw DepthBundleError("ARKit reference confidence map size does not match depth")
+                }
+            }
+        }
         var extra = extra
         if let photo {
             extra["photo_file"] = photo.name
             extra["photo_in_bundle"] = true
         }
         let meta = makeMeta(frames: frames, photoIndex: photoIndex, geometry: g,
-                            device: device, extra: extra, created: created, source: source, closeup: closeup)
+                            device: device, extra: extra, created: created, source: source, closeup: closeup,
+                            reference: reference)
         guard JSONSerialization.isValidJSONObject(meta) else { throw DepthBundleError("meta.json is not valid JSON") }
         let json = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
 
@@ -485,6 +538,16 @@ enum DepthBundleWriter {
                 }
             }
             if let v = c.video { zip.add(v.name, v.data) }
+        }
+        if let r = reference {
+            for (i, f) in r.frames.enumerated() {
+                let name = String(format: "%03d", i)
+                zip.add("arkit_reference/depth/\(name).npy", npy(f.depth, descr: "<f4", rows: f.rows, cols: f.cols))
+                if let conf = f.confidence {
+                    zip.add("arkit_reference/confidence/\(name).npy", npy(conf, descr: "|u1", rows: f.rows, cols: f.cols))
+                }
+            }
+            if let v = r.video { zip.add(v.name, v.data) }
         }
         return zip.finished()
     }
@@ -1092,6 +1155,69 @@ struct CloseupRecording {
     var imageSize: [Int]? = nil           // [rows, cols] of the camera image that intrinsics and circles refer to
 }
 
+/// ARKit pass recorded right after an AVF-mode close-up, of the same wound (AVFoundation's LiDAR
+/// camera and ARKit cannot run at the same time). Its posed sceneDepth frames and video let a PC
+/// script place the AVF close-up frames in this ARKit world by matching camera images.
+struct ReferenceRecording {
+    var frames: [DepthBundleFrame]
+    var stopReason: String
+    var seconds: Double
+    var imageSize: [Int]                  // [rows, cols] of the camera image the intrinsics refer to
+    var settings: [String: Any]
+    var video: CloseupVideo? = nil
+}
+
+/// The ARKit reference pass: keeps every `depthStep`-th ARKit frame (and every `videoStep`-th camera
+/// image for the video) until `maxSeconds` after the first frame or `maxFrames` kept frames, unless
+/// stopped by hand first.
+struct ReferencePass {
+    struct Settings {
+        var depthStep = 6                 // ARKit runs at 60 fps: 10 depth frames a second
+        var videoStep = 2                 // 30 video frames a second
+        var maxSeconds = 12.0
+        var maxFrames = 150
+
+        var asDictionary: [String: Any] {
+            ["depth_step": depthStep, "video_step": videoStep, "max_seconds": maxSeconds, "max_frames": maxFrames]
+        }
+    }
+
+    enum Stop: String {
+        case timeLimit = "time_limit"
+        case frameLimit = "frame_limit"
+    }
+
+    let settings: Settings
+    private(set) var frames: [DepthBundleFrame] = []
+    private(set) var seen = 0
+    private(set) var firstTimestamp: Double?
+    private(set) var lastTimestamp: Double?
+    private(set) var lastTakesVideo = false
+
+    init(settings: Settings = Settings()) {
+        self.settings = settings
+    }
+
+    var seconds: Double {
+        guard let a = firstTimestamp, let b = lastTimestamp else { return 0 }
+        return b - a
+    }
+
+    var normalFrames: Int { frames.filter { $0.trackingState == "normal" }.count }
+
+    /// Adds the next ARKit frame; returns why the pass should stop, if it should.
+    mutating func add(_ f: DepthBundleFrame) -> Stop? {
+        seen += 1
+        if firstTimestamp == nil { firstTimestamp = f.timestamp }
+        lastTimestamp = f.timestamp
+        lastTakesVideo = (seen - 1) % max(settings.videoStep, 1) == 0
+        if (seen - 1) % max(settings.depthStep, 1) == 0 { frames.append(f) }
+        if seconds >= settings.maxSeconds { return .timeLimit }
+        if frames.count >= settings.maxFrames { return .frameLimit }
+        return nil
+    }
+}
+
 /// Close-up without camera tracking (AVF mode). An image tracker reports where the marked circle's
 /// centre is in each frame (nil when it lost it); the circle's size follows from the depth inside
 /// it, since the wound keeps its size in metres. Coverage counts, for points on a 2 mm grid over the
@@ -1275,7 +1401,16 @@ private struct FinishedCapture {
 }
 
 private enum CaptureStage {
-    case idle, overview, marking, closeup, saving
+    case idle, overview, marking, closeup, reference, saving
+}
+
+/// Settings switch for the ARKit reference pass after an AVF-mode close-up (on unless turned off).
+enum ReferencePassSetting {
+    private static let key = "ARKitReferencePass"
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
 }
 
 /// Settings switch for the close-up step after each photo (on unless turned off).
@@ -1346,6 +1481,14 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private var videoUnavailable = false
     private let overlay = CloseupOverlay()
 
+    private var pendingCloseup: CloseupRecording?
+    private var referencePass: ReferencePass?
+    private var referenceWriter: CloseupVideoWriter?
+    private var referenceVideoUnavailable = false
+    private var referenceImageSize = [1440, 1920]
+    /// Simulator test: the reference pass takes synthetic frames instead of running ARKit.
+    var simulatedReferencePass = false
+
     @IBOutlet private var rgbView: MetalView!
     @IBOutlet private var depthView: MetalView!
     @IBOutlet private var recordButton: RecordButton!
@@ -1406,16 +1549,15 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
 
     override func viewDidDisappear(_ animated: Bool) {
         cameraReady = false
-        if avfMode {
-            avfCamera?.stop()
-        } else {
-            session.pause()
-        }
+        if avfMode { avfCamera?.stop() }
+        session.pause()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         if stage == .marking || stage == .closeup {
             finishCloseup(reason: "left_screen", keepVideo: false)
+        } else if stage == .reference {
+            finishReference(reason: "left_screen", keepVideo: false)
         }
         sequencer.reset()
         burst.reset()
@@ -1473,6 +1615,8 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                 finishCloseup(reason: "skipped")
             } else if stage == .closeup {
                 finishCloseup(reason: "user_done")
+            } else if stage == .reference {
+                finishReference(reason: "user_done")
             }
             return
         }
@@ -1527,6 +1671,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        if avfMode {
+            referenceFrame(frame)
+            return
+        }
         self.renderer!.render(frame: frame)
         imageRows = CVPixelBufferGetHeight(frame.capturedImage)
         imageCols = CVPixelBufferGetWidth(frame.capturedImage)
@@ -1803,12 +1951,14 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         videoWriter = nil
         guard let recording else {
             writer?.cancel()
-            finishCapture(capture, closeup: nil, note: reason)
+            var c = capture
+            if avfMode { c.extra["arkit_reference_step"] = "no_closeup" }
+            finishCapture(c, closeup: nil, note: reason)
             return
         }
         guard keepVideo, let writer else {
             writer?.cancel()
-            finishCapture(capture, closeup: recording, note: "recorded")
+            closeupRecorded(capture, recording, leaving: !keepVideo)
             return
         }
         showStatus("Saving video...", seconds: 30)
@@ -1819,14 +1969,168 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                     withVideo.video = CloseupVideo(name: "closeup/video.mp4", data: data, timestamps: writer.timestamps,
                                                    rows: writer.rows, cols: writer.cols)
                 }
-                self?.finishCapture(capture, closeup: withVideo, note: "recorded")
+                self?.closeupRecorded(capture, withVideo, leaving: false)
             }
+        }
+    }
+
+    // MARK: - ARKit reference pass (AVF mode, after the close-up)
+
+    /// AVF mode follows a recorded close-up with the ARKit reference pass (Settings); otherwise, or
+    /// when leaving the screen, the capture is saved straight away.
+    private func closeupRecorded(_ capture: FinishedCapture, _ recording: CloseupRecording, leaving: Bool) {
+        guard avfMode else {
+            finishCapture(capture, closeup: recording, note: "recorded")
+            return
+        }
+        var c = capture
+        if leaving {
+            c.extra["arkit_reference_step"] = "left_screen"
+        } else if !ReferencePassSetting.enabled {
+            c.extra["arkit_reference_step"] = "off"
+        } else if !simulatedReferencePass && !(ARWorldTrackingConfiguration.isSupported
+                                               && ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)) {
+            c.extra["arkit_reference_step"] = "unsupported"
+        } else {
+            startReference(c, closeup: recording)
+            return
+        }
+        finishCapture(c, closeup: recording, note: "recorded")
+    }
+
+    private func startReference(_ capture: FinishedCapture, closeup: CloseupRecording) {
+        pendingCapture = capture
+        pendingCloseup = closeup
+        referencePass = ReferencePass()
+        referenceWriter = nil
+        referenceVideoUnavailable = false
+        referenceImageSize = [imageRows, imageCols]
+        stage = .reference
+        setButtonTitle("Done")
+        fpsButton.isHidden = false
+        showStatus("ARKit reference:\nstarting...", seconds: 600)
+        guard !simulatedReferencePass else { return }
+        // ARKit cannot open the camera until the AVF session has stopped.
+        cameraReady = false
+        avfCamera?.stop { [weak self] in
+            guard let self, self.stage == .reference else { return }
+            self.session.delegate = self
+            let config = ARWorldTrackingConfiguration()
+            config.frameSemantics.insert(.sceneDepth)
+            self.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        }
+        let number = burstNumber
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, self.stage == .reference, self.burstNumber == number,
+                  (self.referencePass?.seen ?? 0) == 0 else { return }
+            self.finishReference(reason: "no_arkit_frames")
+        }
+    }
+
+    private func referenceFrame(_ frame: ARFrame) {
+        guard stage == .reference else { return }
+        renderer?.render(frame: frame)
+        referenceImageSize = [CVPixelBufferGetHeight(frame.capturedImage), CVPixelBufferGetWidth(frame.capturedImage)]
+        // Copy now: holding on to ARFrames stalls the session.
+        guard let depthFrame = copyDepthFrame(frame) else { return }
+        if processReference(depthFrame) {
+            appendReferenceVideo(frame.capturedImage, timestamp: frame.timestamp)
+        }
+    }
+
+    /// One ARKit frame of the reference pass (or a synthetic one in the Simulator test). Returns
+    /// whether its camera image belongs in the reference video.
+    @discardableResult
+    func processReference(_ frame: DepthBundleFrame) -> Bool {
+        guard stage == .reference, var pass = referencePass else { return false }
+        let stop = pass.add(frame)
+        referencePass = pass
+        if pass.seen % 6 == 1 { showStatus(referenceHint(frame, pass), seconds: 600) }
+        if let stop {
+            finishReference(reason: stop.rawValue)
+            return false
+        }
+        return pass.lastTakesVideo
+    }
+
+    private func referenceHint(_ f: DepthBundleFrame, _ pass: ReferencePass) -> String {
+        let secs = Int(pass.seconds.rounded(.down))
+        guard f.trackingState == "normal" else {
+            return "ARKit reference  \(secs) s\nstarting, move slowly"
+        }
+        let d = DepthBundleWriter.centreStats(f).distanceM.map { String(format: "%.1f cm", $0 * 100) } ?? "--"
+        let hint = pass.seconds < 4 ? "move back to about 25 cm" : "now slowly toward the wound"
+        return "ARKit  \(d)  \(secs) s\n\(hint)"
+    }
+
+    private func appendReferenceVideo(_ image: CVPixelBuffer, timestamp: Double) {
+        guard stage == .reference else { return }
+        if referenceWriter == nil && !referenceVideoUnavailable {
+            referenceWriter = CloseupVideoWriter(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+            referenceVideoUnavailable = referenceWriter == nil
+        }
+        referenceWriter?.append(image, timestamp: timestamp)
+    }
+
+    /// Ends the reference pass, saves the capture with the close-up and whatever ARKit recorded, and
+    /// gives the camera back to AVFoundation.
+    private func finishReference(reason: String, keepVideo: Bool = true) {
+        guard stage == .reference, var capture = pendingCapture else { return }
+        let closeup = pendingCloseup
+        pendingCapture = nil
+        pendingCloseup = nil
+        stage = .saving
+        fpsButton.isHidden = true
+        let pass = referencePass
+        referencePass = nil
+        let writer = referenceWriter
+        referenceWriter = nil
+        if !simulatedReferencePass {
+            session.pause()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.viewIfLoaded?.window != nil else { return }
+                self.startAVF()
+            }
+        }
+        guard let pass, !pass.frames.isEmpty else {
+            writer?.cancel()
+            capture.extra["arkit_reference_step"] = reason == "user_done" ? "skipped" : reason
+            finishCapture(capture, closeup: closeup, note: "recorded")
+            return
+        }
+        capture.extra["arkit_reference_step"] = "recorded"
+        let finished = capture
+        let recording = ReferenceRecording(frames: pass.frames, stopReason: reason, seconds: pass.seconds,
+                                           imageSize: referenceImageSize, settings: pass.settings.asDictionary)
+        guard keepVideo, let writer else {
+            writer?.cancel()
+            finishCapture(finished, closeup: closeup, note: "recorded", reference: recording)
+            return
+        }
+        showStatus("Saving video...", seconds: 30)
+        writer.finish { data in
+            DispatchQueue.main.async { [weak self] in
+                var withVideo = recording
+                if let data {
+                    withVideo.video = CloseupVideo(name: "arkit_reference/video.mp4", data: data,
+                                                   timestamps: writer.timestamps, rows: writer.rows, cols: writer.cols)
+                }
+                self?.finishCapture(finished, closeup: closeup, note: "recorded", reference: withVideo)
+            }
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        print("ARKit session failed: \(error.localizedDescription)")
+        if avfMode && stage == .reference {
+            finishReference(reason: "arkit_failed")
         }
     }
 
     // MARK: - Writing
 
-    private func finishCapture(_ capture: FinishedCapture, closeup: CloseupRecording?, note: String) {
+    private func finishCapture(_ capture: FinishedCapture, closeup: CloseupRecording?, note: String,
+                               reference: ReferenceRecording? = nil) {
         stage = .saving
         let geometry = PhotoGeometry(sourceRows: capture.photo.rows, sourceCols: capture.photo.cols,
                                      outSize: photoSize)
@@ -1836,6 +2140,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             let result: Result<SavedCapture, Error>
             do {
                 result = .success(try RecordSessionViewController.writeCapture(capture, closeup: closeup, note: note,
+                                                                               reference: reference,
                                                                                geometry: geometry, device: device))
             } catch {
                 result = .failure(error)
@@ -1847,6 +2152,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     private static func writeCapture(_ capture: FinishedCapture, closeup: CloseupRecording?, note: String,
+                                     reference: ReferenceRecording? = nil,
                                      geometry g: PhotoGeometry, device: [String: Any]) throws -> SavedCapture {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1865,12 +2171,13 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
                                                    geometry: g, device: device, extra: extra,
                                                    created: capture.created, source: capture.source,
                                                    photo: (name: "\(id).jpg", jpeg: jpeg),
-                                                   closeup: closeup)
+                                                   closeup: closeup, reference: reference)
         // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
         let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
         // Short enough for the two-line status label on a phone.
         let unit = capture.source.captureAPI == "ARKit" ? "frames" : "photos"
-        let counts = closeup.map { "\(capture.frames.count) + \($0.frames.count) close-up" } ?? "\(capture.frames.count) \(unit)"
+        var counts = closeup.map { "\(capture.frames.count) + \($0.frames.count) close-up" } ?? "\(capture.frames.count) \(unit)"
+        if let reference { counts += " + \(reference.frames.count) ARKit" }
         return SavedCapture(name: "\(id) (\(counts))", place: place)
     }
 
@@ -1960,6 +2267,8 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             finishCloseup(reason: "skipped")
         case .closeup:
             finishCloseup(reason: "user_done")
+        case .reference:
+            finishReference(reason: "user_done")
         default:
             break
         }
@@ -2436,9 +2745,11 @@ final class AVFDepthCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, A
         }
     }
 
-    func stop() {
+    /// `done` runs on the main queue once the session has stopped and released the camera.
+    func stop(_ done: (() -> Void)? = nil) {
         sessionQueue.async {
             if self.session.isRunning { self.session.stopRunning() }
+            if let done { DispatchQueue.main.async(execute: done) }
         }
         dataQueue.async { self.tracker.stop() }
     }

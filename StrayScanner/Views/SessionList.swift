@@ -154,6 +154,7 @@ struct SettingsView: View {
     @State private var problem = false
     @State private var closeupOn = CloseupSetting.enabled
     @State private var depthSource = DepthSourceSetting.current
+    @State private var referenceOn = ReferencePassSetting.enabled
 
     var body: some View {
         NavigationView {
@@ -214,6 +215,10 @@ struct SettingsView: View {
                     }
                     .pickerStyle(SegmentedPickerStyle())
                     .accessibilityIdentifier("depthSourcePicker")
+                    Toggle("ARKit reference pass after the close-up", isOn: Binding(
+                        get: { referenceOn },
+                        set: { referenceOn = $0; ReferencePassSetting.enabled = $0 }))
+                        .accessibilityIdentifier("referencePassToggle")
                 } header: {
                     Text("Depth source")
                 } footer: {
@@ -225,6 +230,11 @@ struct SettingsView: View {
                     depth (higher resolution, no confidence or camera positions); the close-up follows the \
                     circle in the camera image and records the 30 fps depth stream. Applies from the next \
                     time the capture screen opens.
+
+                    ARKit reference pass (AVF mode only): after the close-up the app switches to ARKit for \
+                    up to 12 seconds. Move back to about 25 cm, then slowly toward the wound again. ARKit's \
+                    camera positions, depth and video go into the same zip, so the close-up can later be \
+                    placed in ARKit's coordinates and compared like for like. Tap Done to stop early.
                     """)
                 }
             }
