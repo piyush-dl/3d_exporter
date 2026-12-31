@@ -6,9 +6,9 @@
  "ends_by": "2026-12-31T12:29:16Z",
  "idle_minutes": 45.0,
  "runs": 3,
- "state": "idle",
+ "state": "ended",
  "sha": "080c1712bdcaec00536985ad5db14f6c8bf5410c",
- "updated": "2026-12-31T07:49:04Z",
+ "updated": "2026-12-31T08:34:17Z",
  "subject": "Depth zip carries a copy of the photo, so one file is the whole capture; Settings text: OneDrive cannot be picked",
  "dir": "runs/003_080c171",
  "ok": true,
@@ -56,5 +56,6 @@
    "log": "08_simulator_test_capture_screen_unsupporte.log"
   }
  ],
- "seconds": 385.1
+ "seconds": 385.1,
+ "reason": "idle"
 }
