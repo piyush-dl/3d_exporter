@@ -6,9 +6,9 @@
  "ends_by": "2026-12-31T15:07:47Z",
  "idle_minutes": 45.0,
  "runs": 3,
- "state": "idle",
+ "state": "ended",
  "sha": "895f9199708788791b45a4bd3fbe3dbea8e44b79",
- "updated": "2026-12-31T10:08:48Z",
+ "updated": "2026-12-31T10:10:46Z",
  "subject": "Close-up step: Skip/Done title shows at once; shorter saved line",
  "dir": "runs/003_895f919",
  "ok": true,
@@ -56,5 +56,6 @@
    "log": "08_simulator_test_capture_screen_unsupporte.log"
   }
  ],
- "seconds": 412.4
+ "seconds": 412.4,
+ "reason": "job cancelled"
 }
