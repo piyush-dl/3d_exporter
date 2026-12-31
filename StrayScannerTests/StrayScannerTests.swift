@@ -366,6 +366,7 @@ final class ExporterSimulatorTests: XCTestCase {
         XCTAssertEqual(closeup["tracking"] as? String, "vision")
         XCTAssertEqual(closeup["stop_reason"] as? String, "coverage")
         XCTAssertEqual(closeup["depth_size"] as? [Int], [240, 320])
+        XCTAssertEqual(closeup["image_size"] as? [Int], [1440, 1920])
         XCTAssertLessThan((closeup["min_distance_m"] as? Double) ?? 1, 0.15)
         let closeupFrames = try XCTUnwrap(closeup["frames"] as? [[String: Any]])
         XCTAssertGreaterThan(closeupFrames.count, 10)

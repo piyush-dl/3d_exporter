@@ -410,6 +410,7 @@ enum DepthBundleWriter {
             "depth_size": c.frames.first.map { [$0.rows, $0.cols] as Any } ?? NSNull(),
             "world": c.world ?? "same ARKit session as frames[].camera_to_world",
             "tracking": c.tracking,
+            "image_size": c.imageSize ?? NSNull(),
             "target": [
                 "centre_world": vector(t.centre),
                 "normal_world": vector(t.normal),
@@ -1088,6 +1089,7 @@ struct CloseupRecording {
     var tracking = "arkit_pose"           // how the target was followed: "arkit_pose" or "vision"
     var circles: [[Double]?]? = nil       // per frame: tracked circle (image x, y, radius px) or nil
     var world: String? = nil              // what target.centre_world is relative to, when not ARKit's world
+    var imageSize: [Int]? = nil           // [rows, cols] of the camera image that intrinsics and circles refer to
 }
 
 /// Close-up without camera tracking (AVF mode). An image tracker reports where the marked circle's
@@ -1787,12 +1789,13 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         if let t = tracker, !t.frames.isEmpty {
             recording = CloseupRecording(frames: t.frames, target: t.target, stopReason: reason, coverage: t.coverage,
                                          minDistance: t.minDistance.isFinite ? t.minDistance : nil,
-                                         settings: t.settings.asDictionary)
+                                         settings: t.settings.asDictionary, imageSize: [t.imageRows, t.imageCols])
         } else if let t = circleTracker, !t.frames.isEmpty {
             recording = CloseupRecording(frames: t.frames, target: t.target, stopReason: reason, coverage: t.coverage,
                                          minDistance: t.minDistance.isFinite ? t.minDistance : nil,
                                          settings: t.settings.asDictionary, tracking: "vision", circles: t.circles,
-                                         world: "camera axes of the marking frame (x right, y up, z toward the viewer); no camera tracking")
+                                         world: "camera axes of the marking frame (x right, y up, z toward the viewer); no camera tracking",
+                                         imageSize: [t.imageRows, t.imageCols])
         }
         tracker = nil
         circleTracker = nil

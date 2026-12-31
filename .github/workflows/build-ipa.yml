@@ -413,7 +413,7 @@ jobs:
               avfCloseup = CloseupRecording(frames: ct.frames, target: t, stopReason: ct.stop?.rawValue ?? "none",
                                             coverage: ct.coverage, minDistance: ct.minDistance,
                                             settings: ct.settings.asDictionary, tracking: "vision", circles: ct.circles,
-                                            world: "camera axes of the marking frame")
+                                            world: "camera axes of the marking frame", imageSize: [1440, 1920])
 
               var gone = CircleCloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
               var goneAt: Int?
@@ -551,6 +551,7 @@ jobs:
               c = am["closeup"]
               assert c["tracking"] == "vision" and c["stop_reason"] == "coverage" and c["depth_size"] == [240, 320], c["stop_reason"]
               assert c["settings"]["tracking_lost_frames"] == 10 and c["world"].startswith("camera axes")
+              assert c["image_size"] == [1440, 1920], c["image_size"]
               for i, f in enumerate(c["frames"]):
                   assert f["camera_to_world"] is None and f["confidence"] is None and f["tracking_state"] is None
                   assert len(f["circle_image"]) == 3
