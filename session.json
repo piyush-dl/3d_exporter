@@ -6,9 +6,9 @@
  "ends_by": "2026-12-31T17:14:56Z",
  "idle_minutes": 45.0,
  "runs": 2,
- "state": "idle",
+ "state": "ended",
  "sha": "079bba0e266c7ff4b1da72776c2aa52c1f53186e",
- "updated": "2026-12-31T12:07:24Z",
+ "updated": "2026-12-31T12:09:40Z",
  "subject": "Close-up meta records the camera image size its intrinsics and circles refer to",
  "dir": "runs/002_079bba0",
  "ok": true,
@@ -56,5 +56,6 @@
    "log": "08_simulator_test_capture_screen_unsupporte.log"
   }
  ],
- "seconds": 423.1
+ "seconds": 423.1,
+ "reason": "job cancelled"
 }
