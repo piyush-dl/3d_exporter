@@ -5,8 +5,12 @@
  "started": "2026-12-31T14:53:10Z",
  "ends_by": "2026-12-31T20:23:01Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-31T14:53:10Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "7cbdac337a182ed999a564a22ae92baf29bcfb24",
+ "updated": "2026-12-31T14:53:33Z",
+ "subject": "AVF mode: ARKit reference pass after the close-up (posed sceneDepth + video under arkit_reference/ for PC registration)",
+ "dir": "runs/001_7cbdac3",
+ "ok": null,
+ "steps": null
 }
