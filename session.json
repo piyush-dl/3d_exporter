@@ -5,8 +5,12 @@
  "started": "2026-12-31T10:30:40Z",
  "ends_by": "2026-12-31T16:00:38Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-31T10:30:40Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "565827d4f5c5afbc943ae0a5ce0e2c91a2b97903",
+ "updated": "2026-12-31T10:31:04Z",
+ "subject": "Capture screen shows the camera image first; tap the picture for depth",
+ "dir": "runs/001_565827d",
+ "ok": null,
+ "steps": null
 }
