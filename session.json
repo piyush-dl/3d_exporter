@@ -6,9 +6,9 @@
  "ends_by": "2026-12-31T16:00:38Z",
  "idle_minutes": 45.0,
  "runs": 1,
- "state": "idle",
+ "state": "ended",
  "sha": "565827d4f5c5afbc943ae0a5ce0e2c91a2b97903",
- "updated": "2026-12-31T10:38:28Z",
+ "updated": "2026-12-31T10:39:57Z",
  "subject": "Capture screen shows the camera image first; tap the picture for depth",
  "dir": "runs/001_565827d",
  "ok": true,
@@ -56,5 +56,6 @@
    "log": "08_simulator_test_capture_screen_unsupporte.log"
   }
  ],
- "seconds": 441.4
+ "seconds": 441.4,
+ "reason": "job cancelled"
 }
