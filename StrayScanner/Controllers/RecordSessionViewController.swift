@@ -1020,6 +1020,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
 
     override func viewDidLoad() {
         self.renderer = CameraRenderer(rgbLayer: rgbView.layer, depthLayer: depthView.layer)
+        // Camera image first (the xib and renderer default to depth); tapping the picture switches.
+        renderer!.renderMode = .rgb
+        rgbView.isHidden = false
+        depthView.isHidden = true
 
         depthView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(viewTapped)))
         rgbView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(viewTapped)))

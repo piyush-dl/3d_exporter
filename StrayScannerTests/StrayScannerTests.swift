@@ -117,6 +117,8 @@ final class ExporterSimulatorTests: XCTestCase {
 
         let labels = views(UILabel.self, in: controller.view).compactMap { $0.text }
         XCTAssertTrue(labels.contains("Point at the target"), "status label text: \(labels)")
+        // The camera image (RGBView, tag 1 in the xib) is shown first, not the depth view.
+        XCTAssertEqual(views(MetalView.self, in: controller.view).filter { !$0.isHidden }.map { $0.tag }, [1])
 
         // ARKit is unsupported in the Simulator: pressing the button must show the app's alert.
         let button = try XCTUnwrap(views(RecordButton.self, in: controller.view).first)
