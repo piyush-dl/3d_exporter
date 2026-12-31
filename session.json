@@ -5,8 +5,12 @@
  "started": "2026-12-31T11:44:59Z",
  "ends_by": "2026-12-31T17:14:56Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-31T11:44:59Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "21160f83cf3a489b3a04898844a1e9fbdd2efb02",
+ "updated": "2026-12-31T11:45:24Z",
+ "subject": "AVF mode: Settings > Depth source switches captures to AVFoundation photo depth with a pose-free close-up",
+ "dir": "runs/001_21160f8",
+ "ok": null,
+ "steps": null
 }
