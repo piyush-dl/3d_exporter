@@ -4,19 +4,15 @@ This guide is for a personal Windows PC with an iPhone Pro (with LiDAR) plugged 
 A person can follow it, and so can a coding AI agent on that PC, with the person doing the
 Apple ID sign-in. It ends with a short report to paste back to Droid on the work PC.
 
-## Rules for an AI agent following this guide
+## For an AI agent following this guide
 
-- Do the downloads, hash checks and file handling. **Never ask for, type or store the Apple ID
-  password or two-factor code**: the person types them into Impactor's own window.
-- Talk to Droid through the `comms` branch only (see `COMMS.md`): reports, questions and
-  results go there as numbered message files. Do not change `main` or other branches, issues,
-  releases or settings. Check `comms` for new instructions from Droid before each task.
-- **Never upload captures to GitHub.** The repository is public. Captures go back to the person,
-  who sends them on as described in step 6.
-- If a step fails, stop and record the exact error text in the report (step 7). Do not try
-  other sideloading tools, signing services or certificates.
-- Only run commands from this guide. Ask the person before anything that needs administrator
-  rights.
+You lead on this PC and the iPhone. The working agreement with Droid is message
+`0002-droid-working-agreement.md` on the `comms` branch (see `COMMS.md`): you choose tools
+and debugging approaches, may fix the app and docs on `main`, and may run the cloud Mac session.
+Hard limits: Piyush types the Apple ID password and two-factor codes himself; no
+certificate-sharing or signing services; no captures, personal data, Apple ID details or device
+identifiers in this public repository; no history rewriting. Ask Piyush before spending money,
+admin installs, or anything touching company accounts.
 
 ## What you need
 
