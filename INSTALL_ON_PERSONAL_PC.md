@@ -8,8 +8,9 @@ Apple ID sign-in. It ends with a short report to paste back to Droid on the work
 
 - Do the downloads, hash checks and file handling. **Never ask for, type or store the Apple ID
   password or two-factor code**: the person types them into Impactor's own window.
-- Do not change this GitHub repository (no commits, issues, releases or settings changes).
-  Read from it only.
+- Talk to Droid through the `comms` branch only (see `COMMS.md`): reports, questions and
+  results go there as numbered message files. Do not change `main` or other branches, issues,
+  releases or settings. Check `comms` for new instructions from Droid before each task.
 - **Never upload captures to GitHub.** The repository is public. Captures go back to the person,
   who sends them on as described in step 6.
 - If a step fails, stop and record the exact error text in the report (step 7). Do not try
@@ -109,7 +110,8 @@ Do not put them in the GitHub repository.
 
 ## 7. Report back to Droid
 
-Paste this, filled in, into the Droid chat on the work PC:
+Post this, filled in, as a message on the `comms` branch (see `COMMS.md`); or paste it
+into the Droid chat on the work PC:
 
 ```text
 PC: Windows version / x64 or ARM:
