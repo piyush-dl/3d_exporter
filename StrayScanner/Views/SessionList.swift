@@ -152,6 +152,7 @@ struct SettingsView: View {
     @State private var picking = false
     @State private var message: String?
     @State private var problem = false
+    @State private var closeupOn = CloseupSetting.enabled
 
     var body: some View {
         NavigationView {
@@ -186,6 +187,21 @@ struct SettingsView: View {
 
                     If the folder cannot be written, that capture is saved on this iPhone instead and the \
                     capture screen says so.
+                    """)
+                }
+                Section {
+                    Toggle("Close-up after each photo", isOn: Binding(
+                        get: { closeupOn },
+                        set: { closeupOn = $0; CloseupSetting.enabled = $0 }))
+                        .accessibilityIdentifier("closeupToggle")
+                } header: {
+                    Text("Close-up step")
+                } footer: {
+                    Text("""
+                    After the photo, tap the wound centre and drag to its edge, then move the iPhone \
+                    slowly toward the circle. The app records depth, camera positions and a short video \
+                    until the wound is covered (or about 8 seconds), then saves everything in the same \
+                    depth zip. Tap Skip to save the photo alone, or Done to stop early.
                     """)
                 }
             }

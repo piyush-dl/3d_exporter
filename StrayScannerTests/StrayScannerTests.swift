@@ -4,9 +4,10 @@
 //
 //  3d_exporter Simulator test. The Simulator has no camera or LiDAR, so ARKit reports
 //  "unsupported" there; the test checks the capture screen and the unsupported-device path,
-//  then drives one capture through the real controller with synthetic depth frames and checks
-//  the files it saves. Screenshots and the saved files go to $SIMSHOT_DIR (set by the build
-//  workflow through TEST_RUNNER_SIMSHOT_DIR) and to the test result attachments.
+//  then drives captures through the real controller with synthetic depth frames: one with the
+//  close-up step (mark the wound, move toward it), others skipping it, and checks the files it
+//  saves. Screenshots and the saved files go to $SIMSHOT_DIR (set by the build workflow through
+//  TEST_RUNNER_SIMSHOT_DIR) and to the test result attachments.
 //
 
 import XCTest
@@ -49,7 +50,35 @@ final class ExporterSimulatorTests: XCTestCase {
         ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
     }
 
-    /// One more synthetic capture through the controller; returns the status label once it reads `saved`.
+    private func status(_ controller: RecordSessionViewController) -> String {
+        views(UILabel.self, in: controller.view).compactMap { $0.text }.joined(separator: " | ")
+    }
+
+    /// The status labels once they contain `text`, or after `seconds`.
+    private func waitForStatus(_ controller: RecordSessionViewController, _ text: String, seconds: Double = 15) -> String {
+        var s = status(controller)
+        var waited = 0.0
+        while !s.contains(text) && waited < seconds {
+            wait(0.1)
+            waited += 0.1
+            s = status(controller)
+        }
+        return s
+    }
+
+    /// meta.json of a depth zip (the first entry, stored uncompressed).
+    private func bundleMeta(_ zip: Data) -> [String: Any]? {
+        let b = [UInt8](zip)
+        guard b.count > 30, Array(b.prefix(4)) == [0x50, 0x4b, 0x03, 0x04] else { return nil }
+        func le16(_ o: Int) -> Int { Int(b[o]) | Int(b[o + 1]) << 8 }
+        let size = le16(18) | le16(20) << 16, n = le16(26), e = le16(28)
+        let start = 30 + n + e
+        guard String(decoding: b[30..<(30 + n)], as: UTF8.self) == "meta.json", start + size <= b.count else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(b[start..<(start + size)]))) as? [String: Any]
+    }
+
+    /// One more synthetic capture through the controller, skipping the close-up step when it is on;
+    /// returns the status label once it reads `saved`.
     private func syntheticCapture(_ controller: RecordSessionViewController, firstFrame: Int,
                                   alreadyRequested: Bool = false, until saved: String) -> String {
         let synthetic = SyntheticCapture()
@@ -60,18 +89,21 @@ final class ExporterSimulatorTests: XCTestCase {
         for i in (firstFrame + 10)..<(firstFrame + 30) {
             controller.process(depthFrame: synthetic.depthFrame(i), photo: { synthetic.imagePlanes() })
         }
-        var status = ""
-        for _ in 0..<150 {
-            wait(0.1)
-            status = views(UILabel.self, in: controller.view).compactMap { $0.text }.joined(separator: " | ")
-            if status.contains(saved) { break }
+        if CloseupSetting.enabled {
+            let s = waitForStatus(controller, "Tap wound", seconds: 5)
+            XCTAssertTrue(s.contains("Tap wound"), "status label: \(s)")
+            controller.fpsButtonTapped()
         }
-        return status
+        return waitForStatus(controller, saved)
     }
 
     func testCaptureScreenAndSyntheticCapture() throws {
         CaptureStorage.useAppFolder()
-        defer { CaptureStorage.useAppFolder() }
+        CloseupSetting.enabled = true
+        defer {
+            CaptureStorage.useAppFolder()
+            CloseupSetting.enabled = true
+        }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let controller = RecordSessionViewController(nibName: "RecordSessionView",
@@ -96,7 +128,7 @@ final class ExporterSimulatorTests: XCTestCase {
         controller.dismiss(animated: false)
         wait(0.5)
 
-        // One capture through the controller with synthetic frames.
+        // One capture through the controller with synthetic frames, then the close-up step.
         let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
             .appendingPathComponent("captures", isDirectory: true)
@@ -109,17 +141,42 @@ final class ExporterSimulatorTests: XCTestCase {
             controller.process(depthFrame: synthetic.depthFrame(i), photo: { synthetic.imagePlanes() })
         }
 
-        var files: [URL] = []
-        var status = ""
-        for _ in 0..<150 {
-            wait(0.1)
-            files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
-            status = views(UILabel.self, in: controller.view).compactMap { $0.text }.joined(separator: " | ")
-            if status.contains("Saved #1") { break }
+        var status = waitForStatus(controller, "Tap wound", seconds: 5)
+        XCTAssertTrue(status.contains("Tap wound"), "status label: \(status)")
+        XCTAssertFalse(controller.requestCapture(), "no new capture while marking")
+        let skip = views(UIButton.self, in: controller.view).first { !$0.isHidden && $0.title(for: .normal) == "Skip" }
+        XCTAssertNotNil(skip, "Skip button shown while marking")
+        snapshot(window, "3a_mark_wound")
+        XCTAssertFalse(controller.markTarget(centre: (x: -500, y: -500), edge: (x: -400, y: -500)),
+                       "a mark with no depth under it is refused")
+        XCTAssertTrue(self.status(controller).contains("No depth there"), "status label: \(self.status(controller))")
+
+        // Mark the synthetic wound: centre and edge in captured-image pixels, as the overlay reports them.
+        let fx = synthetic.fx, d0 = synthetic.distance
+        let centre = (x: synthetic.cx + synthetic.offsetX / d0 * fx, y: synthetic.cy + synthetic.offsetY / d0 * fx)
+        let edge = (x: centre.x + synthetic.radius / d0 * fx, y: centre.y)
+        XCTAssertTrue(controller.markTarget(centre: centre, edge: edge))
+        XCTAssertTrue(self.status(controller).contains("Move slowly"), "status label: \(self.status(controller))")
+        let done = views(UIButton.self, in: controller.view).first { !$0.isHidden && $0.title(for: .normal) == "Done" }
+        XCTAssertNotNil(done, "Done button shown while recording the close-up")
+
+        // Move from 25 cm to 12 cm along the optical axis, then hold until the step stops itself.
+        for k in 0..<180 {
+            let d = max(0.12, 0.25 - 0.13 * Double(k) / 60)
+            controller.process(depthFrame: synthetic.approachFrame(30 + k, at: d), photo: { nil })
+            if k == 40 {
+                wait(0.3)
+                snapshot(window, "3b_closeup")
+            }
+            if self.status(controller).contains("Sav") { break }
         }
+        var files: [URL] = []
+        status = waitForStatus(controller, "Saved #1")
+        files = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
         snapshot(window, "3_after_synthetic_capture")
         XCTAssertTrue(status.contains("Saved #1"), "status label: \(status)")
-        XCTAssertTrue(status.contains("15 frames"), "status label: \(status)")
+        XCTAssertTrue(status.contains("15 frames + "), "status label: \(status)")
+        XCTAssertTrue(status.contains("close-up"), "status label: \(status)")
         XCTAssertEqual(files.filter { $0.pathExtension == "jpg" }.count, 1, "\(files)")
         XCTAssertEqual(files.filter { $0.lastPathComponent.hasSuffix("_depth.zip") }.count, 1, "\(files)")
         // The zip carries a copy of the photo (stored, so its bytes appear as they are).
@@ -128,6 +185,15 @@ final class ExporterSimulatorTests: XCTestCase {
         let zipBytes = try Data(contentsOf: firstZip), jpgBytes = try Data(contentsOf: firstJpg)
         XCTAssertNotNil(zipBytes.range(of: jpgBytes), "the depth zip contains the photo")
         XCTAssertNotNil(zipBytes.range(of: Data(firstJpg.lastPathComponent.utf8)), "under the photo's name")
+        XCTAssertNotNil(zipBytes.range(of: Data("closeup/depth/000.npy".utf8)), "close-up depth in the zip")
+        let meta = try XCTUnwrap(bundleMeta(zipBytes), "meta.json")
+        XCTAssertEqual(meta["closeup_step"] as? String, "recorded")
+        let closeup = try XCTUnwrap(meta["closeup"] as? [String: Any])
+        XCTAssertEqual(closeup["stop_reason"] as? String, "coverage")
+        XCTAssertTrue(closeup["video"] is NSNull, "no camera images in the Simulator, so no video")
+        let closeupFrames = (closeup["frames"] as? [Any])?.count ?? 0
+        XCTAssertGreaterThan(closeupFrames, 10)
+        XCTAssertLessThan((closeup["min_distance_m"] as? Double) ?? 1, 0.15)
         XCTAssertTrue(controller.requestCapture(), "a new capture can start once the last one is saved")
         XCTAssertFalse(dismissed)
 
@@ -147,9 +213,10 @@ final class ExporterSimulatorTests: XCTestCase {
         XCTAssertNil(CaptureStorage.checkChosenFolder())
         XCTAssertEqual(listing(chosen), [], "the write check leaves nothing behind")
 
-        // The shutter was already pressed above ("a new capture can start").
-        status = syntheticCapture(controller, firstFrame: 100, alreadyRequested: true, until: "Saved #2")
+        // The shutter was already pressed above ("a new capture can start"); this one skips the close-up.
+        status = syntheticCapture(controller, firstFrame: 300, alreadyRequested: true, until: "Saved #2")
         XCTAssertTrue(status.contains("Saved #2 to OneDrive_test"), "status label: \(status)")
+        XCTAssertFalse(status.contains("close-up"), "status label: \(status)")
         let inChosen = listing(chosen)
         XCTAssertEqual(inChosen.filter { $0.hasSuffix(".jpg") }.count, 1, "\(inChosen)")
         XCTAssertEqual(inChosen.filter { $0.hasSuffix("_depth.zip") }.count, 1, "\(inChosen)")
@@ -159,14 +226,27 @@ final class ExporterSimulatorTests: XCTestCase {
         let zipData = try Data(contentsOf: chosen.appendingPathComponent(zipName))
         XCTAssertGreaterThan(zipData.count, 100_000)
         XCTAssertEqual(Array(zipData.prefix(4)), [0x50, 0x4b, 0x03, 0x04], "zip header")
+        let skippedMeta = bundleMeta(zipData)
+        XCTAssertEqual(skippedMeta?["closeup_step"] as? String, "skipped")
+        XCTAssertNil(skippedMeta?["closeup"], "no close-up section when skipped")
 
         // The chosen folder has gone: the capture is kept on the iPhone and the screen says so.
         try FileManager.default.removeItem(at: chosen)
-        status = syntheticCapture(controller, firstFrame: 200, until: "Saved #3")
+        status = syntheticCapture(controller, firstFrame: 400, until: "Saved #3")
         snapshot(window, "4_saved_on_iphone_instead")
         XCTAssertTrue(status.contains("Saved #3 on iPhone, not in OneDrive_test"), "status label: \(status)")
         XCTAssertEqual(listing(docs).count, 4, "\(listing(docs))")
         XCTAssertFalse(dismissed)
+
+        // Close-up step turned off in Settings: saved straight after the burst.
+        CaptureStorage.useAppFolder()
+        CloseupSetting.enabled = false
+        status = syntheticCapture(controller, firstFrame: 500, until: "Saved #4")
+        XCTAssertTrue(status.contains("Saved #4"), "status label: \(status)")
+        XCTAssertEqual(listing(docs).count, 6, "\(listing(docs))")
+        let newest = try XCTUnwrap(listing(docs).filter { $0.hasSuffix("_depth.zip") }.last)
+        XCTAssertEqual(bundleMeta(try Data(contentsOf: docs.appendingPathComponent(newest)))?["closeup_step"] as? String, "off")
+        CloseupSetting.enabled = true
 
         // Settings screen with a folder chosen.
         try FileManager.default.createDirectory(at: chosen, withIntermediateDirectories: true)

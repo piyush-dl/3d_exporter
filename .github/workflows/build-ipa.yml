@@ -206,8 +206,114 @@ jobs:
           }
           check(!seq.isCapturing, "sequencer idle after an unavailable photo")
 
-          // Synthetic wound scene through the same path as the app, for the pipeline check.
+          // Close-up step on the synthetic scene: geometry, marking, and the tracker's stop rules.
           let syn = SyntheticCapture()
+          if let fg = FrameGeometry(syn.depthFrame(0), imageRows: 1440, imageCols: 1920) {
+              check(abs(fg.cx - 127.5) < 1e-9 && abs(fg.cy - 95.5) < 1e-9 && abs(fg.fx - 1400.0 * 256 / 1920) < 1e-9,
+                    "grid intrinsics with the pixel-centre rule (\(fg.fx), \(fg.cx), \(fg.cy))")
+              let ahead = fg.worldPoint(u: 127.5, v: 95.5, depth: 0.25)
+              check(simd_length(ahead - SIMD3<Double>(0, 0, -0.25)) < 1e-12, "optical axis points along -z (\(ahead))")
+              let up = fg.worldPoint(u: 127.5, v: 10, depth: 0.25)
+              check(up.y > 0, "image rows above the centre are world +y (\(up))")
+              let ip = fg.imagePoint(gridU: 127.5, gridV: 95.5)
+              check(abs(ip.x - 959.5) < 1e-9 && abs(ip.y - 719.5) < 1e-9, "grid centre maps to the image centre \(ip)")
+          } else { check(false, "FrameGeometry of a synthetic frame") }
+          var turned = syn.depthFrame(0)
+          let ang = 0.3
+          turned.cameraToWorld = [[cos(ang), 0, sin(ang), 0.1], [0, 1, 0, -0.2], [-sin(ang), 0, cos(ang), 0.3], [0, 0, 0, 1]]
+          if let fg = FrameGeometry(turned, imageRows: 1440, imageCols: 1920), let q = fg.project(fg.worldPoint(u: 40.25, v: 150.5, depth: 0.2)) {
+              check(abs(q.u - 40.25) < 1e-9 && abs(q.v - 150.5) < 1e-9 && abs(q.z - 0.2) < 1e-12,
+                    "world point of a turned camera projects back \(q)")
+              check(simd_length(fg.cameraPosition - SIMD3<Double>(0.1, -0.2, 0.3)) < 1e-12, "camera position from the pose")
+          } else { check(false, "FrameGeometry round trip") }
+
+          let fxImg = syn.fx
+          let markCentre = (x: syn.cx + syn.offsetX / syn.distance * fxImg, y: syn.cy + syn.offsetY / syn.distance * fxImg)
+          let markEdge = (x: markCentre.x + syn.radius / syn.distance * fxImg, y: markCentre.y)
+          check(CloseupTarget.mark(frame: syn.depthFrame(40), imageRows: 1440, imageCols: 1920,
+                                   centre: (x: -500, y: -500), edge: (x: -400, y: -500)) == nil, "marking outside the depth map is refused")
+          var synCloseup: CloseupRecording?
+          if let t = CloseupTarget.mark(frame: syn.depthFrame(40), imageRows: 1440, imageCols: 1920,
+                                        centre: markCentre, edge: markEdge) {
+              let zc = syn.distance + syn.recessDepth
+              let want = SIMD3<Double>(syn.offsetX * zc / syn.distance, -syn.offsetY * zc / syn.distance, -zc)
+              check(abs(t.centre.x - want.x) < 3e-4 && abs(t.centre.y - want.y) < 3e-4 && abs(t.centre.z - want.z) < 5e-4,
+                    "marked centre \(t.centre) near \(want)")
+              let wantR = syn.radius * zc / syn.distance
+              check(abs(t.radius - wantR) < 3e-4, "marked radius \(t.radius) near \(wantR)")
+              check(simd_dot(t.normal, simd_normalize(-t.centre)) > 0.9999, "normal faces the camera")
+              check(abs(t.centreImage.x - markCentre.x) < 1e-9 && abs(t.radiusImage - syn.radius / syn.distance * fxImg) < 2,
+                    "image centre and radius kept (\(t.radiusImage) px)")
+
+              // Approach from 25 cm to 12 cm, then hold: stops on coverage.
+              var tracker = CloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var stoppedAt: Int?
+              for k in 0..<120 {
+                  let d = max(0.12, 0.25 - 0.13 * Double(k) / 40)
+                  let u = tracker.add(syn.approachFrame(100 + 3 * k, at: d))
+                  if k == 20 {
+                      let zcam = -t.centre.z - (syn.distance - d)
+                      let ex = syn.cx + fxImg * t.centre.x / zcam, ey = syn.cy - fxImg * t.centre.y / zcam
+                      let dist = (t.centre.x * t.centre.x + t.centre.y * t.centre.y + zcam * zcam).squareRoot()
+                      if let c = u.centreImage, let r = u.radiusImage, let ud = u.distance {
+                          check(abs(c.x - ex) < 1e-6 && abs(c.y - ey) < 1e-6 && abs(ud - dist) < 1e-9 &&
+                                abs(r - fxImg * t.radius / zcam) < 1e-6 && u.inView && !u.close,
+                                "tracker follows the disc at \(d) m: \(c), r \(r), \(ud) m")
+                      } else { check(false, "tracker update at k = 20") }
+                  }
+                  if let s = u.stop {
+                      check(s == .coverage, "approach stops on coverage (\(s), k = \(k), coverage \(u.coverage))")
+                      stoppedAt = k
+                      break
+                  }
+              }
+              print("approach: stopped at \(String(describing: stoppedAt)), \(tracker.frames.count) frames, min distance \(tracker.minDistance)")
+              check(stoppedAt != nil && tracker.coverage >= 0.98 && tracker.minDistance <= 0.15,
+                    "approach covered the disc (\(tracker.coverage), \(tracker.minDistance) m, \(tracker.cells.count) cells)")
+              synCloseup = CloseupRecording(frames: tracker.frames, target: t, stopReason: tracker.stop?.rawValue ?? "none",
+                                            coverage: tracker.coverage, minDistance: tracker.minDistance,
+                                            settings: tracker.settings.asDictionary)
+
+              // No good depth close up (confidence 0): stops after 10 such frames.
+              var lost = CloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var lostAt: Int?
+              for k in 0..<30 {
+                  var f = syn.approachFrame(300 + 3 * k, at: 0.14)
+                  f.confidence = Data(repeating: 0, count: f.rows * f.cols)
+                  if let s = lost.add(f).stop { check(s == .depthLost, "low confidence stops as depth_lost (\(s))"); lostAt = k; break }
+              }
+              check(lostAt == 9 && lost.coverage == 0, "depth lost after 10 frames (\(String(describing: lostAt)))")
+
+              // Never close: stops 8 s after the first frame.
+              var slow = CloseupTracker(target: t, imageRows: 1440, imageCols: 1920)
+              var slowAt: Int?
+              for k in 0..<400 {
+                  if let s = slow.add(syn.approachFrame(600 + 3 * k, at: 0.25)).stop {
+                      check(s == .timeLimit, "far away stops on time (\(s))"); slowAt = k; break
+                  }
+              }
+              check(slowAt == 160, "time limit after 8 s (\(String(describing: slowAt)))")
+
+              // The video travels in the zip as it is.
+              if var withVideo = synCloseup {
+                  let fake = Data("not really an mp4 but bytes all the same".utf8)
+                  withVideo.video = CloseupVideo(name: "closeup/video.mp4", data: fake, timestamps: [1, 2], rows: 1440, cols: 1920)
+                  let one = syn.depthFrame(0)
+                  if let zip = try? DepthBundleWriter.makeBundle(frames: [one], photoIndex: 0,
+                                                                 geometry: PhotoGeometry(sourceRows: 1440, sourceCols: 1920, outSize: 720),
+                                                                 device: [:], closeup: withVideo) {
+                      check(zip.range(of: fake) != nil && zip.range(of: Data("closeup/video.mp4".utf8)) != nil
+                            && zip.range(of: Data("closeup/depth/000.npy".utf8)) != nil, "close-up video and depth in the zip")
+                  } else { check(false, "bundle with a close-up video") }
+                  var odd = withVideo
+                  odd.frames[0].rows = 100
+                  check((try? DepthBundleWriter.makeBundle(frames: [one], photoIndex: 0,
+                                                           geometry: PhotoGeometry(sourceRows: 1440, sourceCols: 1920, outSize: 720),
+                                                           device: [:], closeup: odd)) == nil, "close-up frames of different sizes are refused")
+              }
+          } else { check(false, "marking the synthetic wound") }
+
+          // Synthetic wound scene through the same path as the app, for the pipeline check.
           var synSeq = CaptureSequencer<CapturedImagePlanes>(framesBefore: 7, framesAfter: 7)
           var synResult: (frames: [DepthBundleFrame], photoIndex: Int, photo: CapturedImagePlanes)?
           for i in 0..<30 {
@@ -224,7 +330,9 @@ jobs:
                   let synJPEG = DepthBundleWriter.jpeg(rgba: synRGBA, size: 720)!
                   let zip = try DepthBundleWriter.makeBundle(frames: r.frames, photoIndex: r.photoIndex, geometry: sg,
                                                              device: ["model_identifier": "ci-synthetic"],
-                                                             photo: (name: "synthetic.jpg", jpeg: synJPEG))
+                                                             extra: ["closeup_step": synCloseup == nil ? "failed" : "recorded"],
+                                                             photo: (name: "synthetic.jpg", jpeg: synJPEG),
+                                                             closeup: synCloseup)
                   try zip.write(to: URL(fileURLWithPath: CommandLine.arguments[3]))
                   try synJPEG.write(to: URL(fileURLWithPath: CommandLine.arguments[4]))
                   check(r.frames.count == 15 && r.photoIndex == 7, "synthetic wound capture written (\(zip.count) bytes)")
@@ -278,12 +386,33 @@ jobs:
           a = np.asarray(img).astype(int)
           assert a[380, 569].min() > 60 and a[100, 100].max() < 10, (a[380, 569], a[100, 100])
           print("bundle and photo OK:", sorted(z.namelist()))
+          if len(sys.argv) > 3:
+              s = zipfile.ZipFile(sys.argv[3])
+              assert s.testzip() is None, "synthetic zip CRC error"
+              sm = json.loads(s.read("meta.json"))
+              assert sm["closeup_step"] == "recorded" and len(sm["frames"]) == 15
+              c = sm["closeup"]
+              assert c["stop_reason"] == "coverage" and c["video"] is None and c["depth_size"] == [192, 256], c["stop_reason"]
+              t = c["target"]
+              assert abs(t["radius_m"] - 0.012 * 0.253 / 0.25) < 3e-4, t
+              assert abs(t["centre_world"][2] + 0.253) < 5e-4 and t["normal_world"][2] > 0.98, t
+              assert c["coverage"] >= 0.98 and c["min_distance_m"] < 0.155, (c["coverage"], c["min_distance_m"])
+              assert c["settings"]["cell_size_m"] == 0.002 and c["settings"]["observations_needed"] == 10
+              zs = []
+              for i, f in enumerate(c["frames"]):
+                  assert f["depth"] == "closeup/depth/%03d.npy" % i and f["confidence"] == "closeup/confidence/%03d.npy" % i
+                  d = np.load(io.BytesIO(s.read(f["depth"])), allow_pickle=False)
+                  k = np.load(io.BytesIO(s.read(f["confidence"])), allow_pickle=False)
+                  assert d.dtype == np.float32 and d.shape == (192, 256) and k.shape == (192, 256)
+                  zs.append(f["camera_to_world"][2][3])
+              assert zs == sorted(zs, reverse=True) and zs[-1] < -0.1, zs
+              print("synthetic close-up OK:", len(c["frames"]), "frames, coverage", c["coverage"], "min distance", c["min_distance_m"])
           PY
           swiftc -O /tmp/dbx/core.swift /tmp/dbx/main.swift -o /tmp/dbx/test
           /tmp/dbx/test /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip /tmp/dbx/synthetic.jpg
           python3 -m venv /tmp/dbx/venv
           /tmp/dbx/venv/bin/pip install -q numpy pillow
-          /tmp/dbx/venv/bin/python /tmp/dbx/check.py /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg
+          /tmp/dbx/venv/bin/python /tmp/dbx/check.py /tmp/dbx/ci_depth.zip /tmp/dbx/ci.jpg /tmp/dbx/synthetic_depth.zip
 
       - name: Build (unsigned)
         run: |
@@ -307,7 +436,7 @@ jobs:
           name: 3d_exporter-ipa
           path: 3d_exporter.ipa
 
-      - name: Simulator test (capture screen, unsupported-device path, synthetic capture)
+      - name: Simulator test (capture screen, unsupported-device path, synthetic capture and close-up)
         run: |
           UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys

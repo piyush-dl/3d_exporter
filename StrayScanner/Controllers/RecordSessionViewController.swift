@@ -12,6 +12,10 @@
 //                                       raw Float32 sceneDepth in metres, confidence,
 //                                       intrinsics and poses for up to 7 frames before
 //                                       the photo frame, the photo frame and 7 after.
+//  After the photo, the close-up step (Settings can turn it off): the user taps the wound centre and
+//  drags to its edge, then moves the phone slowly toward it; depth, confidence, poses (every 3rd ARKit
+//  frame) and an HEVC video go into the same zip under closeup/ until the marked disc is covered by
+//  enough close, high-confidence depth, depth fails up close, 8 s pass, or the user taps Done.
 //  By default the files are visible in the Files app under On My iPhone > 3d_exporter > captures.
 //  Settings (gear on the home screen) can point captures to another folder once (On My iPhone or
 //  iCloud Drive; iOS greys out OneDrive and other third-party providers for folder picking);
@@ -22,6 +26,7 @@ import Foundation
 import UIKit
 import Metal
 import ARKit
+import AVFoundation
 import CoreVideo
 import ImageIO
 import CoreGraphics
@@ -276,7 +281,8 @@ enum DepthBundleWriter {
     }
 
     static func makeMeta(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
-                         device: [String: Any], extra: [String: Any], created: Date) -> [String: Any] {
+                         device: [String: Any], extra: [String: Any], created: Date,
+                         closeup: CloseupRecording? = nil) -> [String: Any] {
         var framesMeta: [[String: Any]] = []
         for (i, f) in frames.enumerated() {
             let name = String(format: "%03d", i)
@@ -329,15 +335,57 @@ enum DepthBundleWriter {
             "frames": framesMeta,
             "guidance": guidance,
         ]
+        if let closeup { meta["closeup"] = closeupMeta(closeup) }
         for (k, v) in extra where meta[k] == nil { meta[k] = v }
         return meta
     }
 
+    static func closeupMeta(_ c: CloseupRecording) -> [String: Any] {
+        var framesMeta: [[String: Any]] = []
+        for (i, f) in c.frames.enumerated() {
+            let name = String(format: "%03d", i)
+            framesMeta.append([
+                "index": i,
+                "depth": "closeup/depth/\(name).npy",
+                "confidence": f.confidence == nil ? NSNull() as Any : "closeup/confidence/\(name).npy" as Any,
+                "timestamp": number(f.timestamp),
+                "intrinsics": f.intrinsics,
+                "camera_to_world": matrixOrNull(f.cameraToWorld),
+                "tracking_state": f.trackingState,
+            ])
+        }
+        let t = c.target
+        func vector(_ v: SIMD3<Double>) -> [Any] { [number(v.x), number(v.y), number(v.z)] }
+        var video: Any = NSNull()
+        if let v = c.video {
+            video = ["file": v.name, "size": [v.rows, v.cols], "codec": "hevc", "rotation_deg": 90,
+                     "frame_timestamps": v.timestamps.map { number($0) }] as [String: Any]
+        }
+        return [
+            "frames": framesMeta,
+            "depth_size": c.frames.first.map { [$0.rows, $0.cols] as Any } ?? NSNull(),
+            "world": "same ARKit session as frames[].camera_to_world",
+            "target": [
+                "centre_world": vector(t.centre),
+                "normal_world": vector(t.normal),
+                "radius_m": number(t.radius),
+                "marked_timestamp": number(t.markedTimestamp),
+                "centre_image": [number(t.centreImage.x), number(t.centreImage.y)],
+                "radius_image_px": number(t.radiusImage),
+            ] as [String: Any],
+            "stop_reason": c.stopReason,
+            "coverage": number(c.coverage),
+            "min_distance_m": c.minDistance.map { number($0) } ?? NSNull(),
+            "settings": c.settings,
+            "video": video,
+        ]
+    }
     /// The depth bundle zip: meta.json, depth/NNN.npy, confidence/NNN.npy, and the photo when given
     /// (stored at the root under its own name, so one file carries the whole capture).
     static func makeBundle(frames: [DepthBundleFrame], photoIndex: Int, geometry g: PhotoGeometry,
                            device: [String: Any], extra: [String: Any] = [:], created: Date = Date(),
-                           photo: (name: String, jpeg: Data)? = nil) throws -> Data {
+                           photo: (name: String, jpeg: Data)? = nil,
+                           closeup: CloseupRecording? = nil) throws -> Data {
         guard !frames.isEmpty, frames.indices.contains(photoIndex) else {
             throw DepthBundleError("no frames to write")
         }
@@ -350,13 +398,24 @@ enum DepthBundleWriter {
                 throw DepthBundleError("confidence map size does not match depth")
             }
         }
+        if let c = closeup {
+            guard let first = c.frames.first else { throw DepthBundleError("the close-up has no frames") }
+            for f in c.frames {
+                guard f.rows == first.rows, f.cols == first.cols, f.depth.count == f.rows * f.cols * 4 else {
+                    throw DepthBundleError("close-up depth frames differ in size")
+                }
+                if let conf = f.confidence, conf.count != f.rows * f.cols {
+                    throw DepthBundleError("close-up confidence map size does not match depth")
+                }
+            }
+        }
         var extra = extra
         if let photo {
             extra["photo_file"] = photo.name
             extra["photo_in_bundle"] = true
         }
         let meta = makeMeta(frames: frames, photoIndex: photoIndex, geometry: g,
-                            device: device, extra: extra, created: created)
+                            device: device, extra: extra, created: created, closeup: closeup)
         guard JSONSerialization.isValidJSONObject(meta) else { throw DepthBundleError("meta.json is not valid JSON") }
         let json = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
 
@@ -369,6 +428,16 @@ enum DepthBundleWriter {
             if let c = f.confidence {
                 zip.add("confidence/\(name).npy", npy(c, descr: "|u1", rows: rows, cols: cols))
             }
+        }
+        if let c = closeup {
+            for (i, f) in c.frames.enumerated() {
+                let name = String(format: "%03d", i)
+                zip.add("closeup/depth/\(name).npy", npy(f.depth, descr: "<f4", rows: f.rows, cols: f.cols))
+                if let conf = f.confidence {
+                    zip.add("closeup/confidence/\(name).npy", npy(conf, descr: "|u1", rows: f.rows, cols: f.cols))
+                }
+            }
+            if let v = c.video { zip.add(v.name, v.data) }
         }
         return zip.finished()
     }
@@ -554,6 +623,7 @@ struct SyntheticCapture {
     var distance = 0.25, recessDepth = 0.003, radius = 0.012
     var offsetX = 0.03, offsetY = -0.015
     var noise: Float = 0.0005
+    var cameraWorldZ = 0.0          // camera position along the world z axis (ARKit: toward the viewer)
 
     var intrinsics: [[Double]] { [[fx, 0, cx], [0, fx, cy], [0, 0, 1]] }
 
@@ -580,13 +650,21 @@ struct SyntheticCapture {
                 depth[v * depthCols + u] = Float(z) + gauss * noise
             }
         }
-        let identity: [[Double]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+        let pose: [[Double]] = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, cameraWorldZ], [0, 0, 0, 1]]
         return DepthBundleFrame(depth: depth.withUnsafeBufferPointer { Data(buffer: $0) },
                                 confidence: Data(repeating: 2, count: depthRows * depthCols),
                                 rows: depthRows, cols: depthCols,
                                 timestamp: 1000 + Double(index) / 60,
-                                intrinsics: intrinsics, cameraToWorld: identity,
+                                intrinsics: intrinsics, cameraToWorld: pose,
                                 trackingState: "normal")
+    }
+
+    /// A frame after the camera has moved straight along its optical axis until the surface is `d` away.
+    func approachFrame(_ index: Int, at d: Double) -> DepthBundleFrame {
+        var moved = self
+        moved.distance = d
+        moved.cameraWorldZ = cameraWorldZ - (distance - d)
+        return moved.depthFrame(index)
     }
 
     func imagePlanes() -> CapturedImagePlanes {
@@ -603,7 +681,263 @@ struct SyntheticCapture {
                                    chromaCols: chromaCols, rows: imageRows, cols: imageCols, videoRange: false)
     }
 }
-// END depth-bundle-core
+
+// MARK: Close-up step (after the photo: mark the wound, then move the phone toward it)
+
+/// Pinhole geometry of one depth frame on its own grid. Intrinsics given for the captured image are
+/// scaled with the pixel-centre rule, as the pipeline's depth_intrinsics does. Camera axes are
+/// ARKit's (x right, y up, z toward the viewer); image and grid pixels are x right, y down.
+struct FrameGeometry {
+    let fx: Double, fy: Double, cx: Double, cy: Double
+    let scaleX: Double, scaleY: Double            // grid pixels per captured-image pixel
+    let cameraToWorld: simd_double4x4
+    let worldToCamera: simd_double4x4
+
+    init?(_ f: DepthBundleFrame, imageRows: Int, imageCols: Int) {
+        let K = f.intrinsics, m = f.cameraToWorld
+        guard imageRows > 0, imageCols > 0, K.count == 3, K.allSatisfy({ $0.count == 3 }),
+              m.count == 4, m.allSatisfy({ $0.count == 4 && $0.allSatisfy { $0.isFinite } }) else { return nil }
+        let sx = Double(f.cols) / Double(imageCols), sy = Double(f.rows) / Double(imageRows)
+        scaleX = sx
+        scaleY = sy
+        fx = K[0][0] * sx
+        fy = K[1][1] * sy
+        cx = (K[0][2] + 0.5) * sx - 0.5
+        cy = (K[1][2] + 0.5) * sy - 0.5
+        let c0 = SIMD4<Double>(m[0][0], m[1][0], m[2][0], m[3][0])
+        let c1 = SIMD4<Double>(m[0][1], m[1][1], m[2][1], m[3][1])
+        let c2 = SIMD4<Double>(m[0][2], m[1][2], m[2][2], m[3][2])
+        let c3 = SIMD4<Double>(m[0][3], m[1][3], m[2][3], m[3][3])
+        cameraToWorld = simd_double4x4(columns: (c0, c1, c2, c3))
+        worldToCamera = cameraToWorld.inverse
+    }
+
+    var cameraPosition: SIMD3<Double> {
+        SIMD3<Double>(cameraToWorld.columns.3.x, cameraToWorld.columns.3.y, cameraToWorld.columns.3.z)
+    }
+
+    /// World point of grid pixel (u, v) at depth z (metres along the optical axis).
+    func worldPoint(u: Double, v: Double, depth z: Double) -> SIMD3<Double> {
+        let w = cameraToWorld * SIMD4<Double>((u - cx) / fx * z, -(v - cy) / fy * z, -z, 1)
+        return SIMD3<Double>(w.x, w.y, w.z)
+    }
+
+    /// Grid pixel and depth of a world point; nil behind the camera.
+    func project(_ p: SIMD3<Double>) -> (u: Double, v: Double, z: Double)? {
+        let c = worldToCamera * SIMD4<Double>(p.x, p.y, p.z, 1)
+        let z = -c.z
+        guard z > 1e-4 else { return nil }
+        return (fx * c.x / z + cx, -fy * c.y / z + cy, z)
+    }
+
+    func gridPoint(imageX x: Double, imageY y: Double) -> (u: Double, v: Double) {
+        ((x + 0.5) * scaleX - 0.5, (y + 0.5) * scaleY - 0.5)
+    }
+
+    func imagePoint(gridU u: Double, gridV v: Double) -> (x: Double, y: Double) {
+        ((u + 0.5) / scaleX - 0.5, (v + 0.5) / scaleY - 0.5)
+    }
+}
+
+extension DepthBundleFrame {
+    /// Median of the valid depths in the (2 * radius + 1)^2 window around a grid point.
+    func medianDepth(u: Double, v: Double, radius: Int, minConfidence: UInt8) -> Double? {
+        let x0 = Int(u.rounded()), y0 = Int(v.rounded())
+        var values: [Double] = []
+        depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            for y in (y0 - radius)...(y0 + radius) where y >= 0 && y < rows {
+                for x in (x0 - radius)...(x0 + radius) where x >= 0 && x < cols {
+                    let i = y * cols + x
+                    if let c = confidence, c[c.startIndex + i] < minConfidence { continue }
+                    let d = raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self)
+                    if d.isFinite && d > 0 { values.append(Double(d)) }
+                }
+            }
+        }
+        values.sort()
+        return values.isEmpty ? nil : values[values.count / 2]
+    }
+}
+
+/// The wound marked on the screen after the photo: a disc in the ARKit session's world coordinates.
+struct CloseupTarget {
+    var centre: SIMD3<Double>
+    var normal: SIMD3<Double>        // unit, toward the camera when marked
+    var radius: Double               // metres
+    var markedTimestamp: Double
+    var centreImage: (x: Double, y: Double)
+    var radiusImage: Double          // captured-image pixels when marked
+
+    static let minRadius = 0.005
+    static let maxRadius = 0.06
+
+    /// `centre` and `edge` are captured-image pixels (where the touch started and where it ended).
+    /// The radius is measured on the plane through the centre facing the camera, so a drag that ends
+    /// on the wound bed or on the rim gives the same answer.
+    static func mark(frame f: DepthBundleFrame, imageRows: Int, imageCols: Int,
+                     centre c: (x: Double, y: Double), edge e: (x: Double, y: Double)) -> CloseupTarget? {
+        guard let g = FrameGeometry(f, imageRows: imageRows, imageCols: imageCols) else { return nil }
+        let gc = g.gridPoint(imageX: c.x, imageY: c.y)
+        guard let z = f.medianDepth(u: gc.u, v: gc.v, radius: 1, minConfidence: 1) else { return nil }
+        let p = g.worldPoint(u: gc.u, v: gc.v, depth: z)
+        let n = simd_normalize(g.cameraPosition - p)
+        let ge = g.gridPoint(imageX: e.x, imageY: e.y)
+        var d = g.worldPoint(u: ge.u, v: ge.v, depth: z) - p
+        d -= simd_dot(d, n) * n
+        let r = min(max(simd_length(d), minRadius), maxRadius)
+        return CloseupTarget(centre: p, normal: n, radius: r, markedTimestamp: f.timestamp,
+                             centreImage: c, radiusImage: r * (g.fx / g.scaleX) / z)
+    }
+}
+
+/// Follows the marked disc while the phone moves toward it. Coverage counts, for points on a 2 mm
+/// grid over the disc, the close frames whose depth there is good (high confidence, within 1 cm of
+/// where the disc should be); the step is complete when nearly every point has enough of them.
+struct CloseupTracker {
+    struct Settings {
+        var closeDistance = 0.15         // metres from the camera to the marked centre
+        var cellSize = 0.002
+        var observationsNeeded = 10
+        var maxSeconds = 8.0
+        var depthLostFrames = 10
+        var depthLostShare = 0.5
+        var minConfidence: UInt8 = 2
+        var coverageDone = 0.98
+
+        var asDictionary: [String: Any] {
+            ["close_distance_m": closeDistance, "cell_size_m": cellSize, "observations_needed": observationsNeeded,
+             "max_seconds": maxSeconds, "depth_lost_frames": depthLostFrames, "depth_lost_share": depthLostShare,
+             "min_confidence": Int(minConfidence), "coverage_done": coverageDone]
+        }
+    }
+
+    enum Stop: String {
+        case coverage
+        case depthLost = "depth_lost"
+        case timeLimit = "time_limit"
+    }
+
+    struct Update {
+        var distance: Double? = nil
+        var centreImage: (x: Double, y: Double)? = nil
+        var radiusImage: Double? = nil
+        var inView = false
+        var goodDepthShare: Double? = nil
+        var close = false
+        var coverage = 0.0
+        var stop: Stop? = nil
+    }
+
+    let target: CloseupTarget
+    let imageRows: Int
+    let imageCols: Int
+    let settings: Settings
+    private(set) var cells: [SIMD3<Double>] = []
+    private(set) var counts: [Int] = []
+    private(set) var frames: [DepthBundleFrame] = []
+    private(set) var minDistance = Double.infinity
+    private(set) var coverage = 0.0
+    private(set) var stop: Stop?
+    private var startTimestamp: Double?
+    private var lostRun = 0
+
+    init(target: CloseupTarget, imageRows: Int, imageCols: Int, settings: Settings = Settings()) {
+        self.target = target
+        self.imageRows = imageRows
+        self.imageCols = imageCols
+        self.settings = settings
+        let n = target.normal
+        let helper = abs(n.x) < 0.9 ? SIMD3<Double>(1, 0, 0) : SIMD3<Double>(0, 1, 0)
+        let a = simd_normalize(simd_cross(n, helper)), b = simd_cross(n, a)
+        let steps = Int(target.radius / settings.cellSize)
+        for i in -steps...steps {
+            for j in -steps...steps {
+                let x = Double(i) * settings.cellSize, y = Double(j) * settings.cellSize
+                if x * x + y * y <= target.radius * target.radius { cells.append(target.centre + x * a + y * b) }
+            }
+        }
+        counts = Array(repeating: 0, count: cells.count)
+    }
+
+    /// One recorded depth frame; it is kept for the bundle until the step stops.
+    mutating func add(_ f: DepthBundleFrame) -> Update {
+        var u = Update()
+        guard stop == nil else {
+            u.coverage = coverage
+            u.stop = stop
+            return u
+        }
+        frames.append(f)
+        if startTimestamp == nil { startTimestamp = f.timestamp }
+        if let g = FrameGeometry(f, imageRows: imageRows, imageCols: imageCols), let pc = g.project(target.centre) {
+            let distance = simd_length(g.cameraPosition - target.centre)
+            minDistance = min(minDistance, distance)
+            let ci = g.imagePoint(gridU: pc.u, gridV: pc.v)
+            let r = (g.fx / g.scaleX) * target.radius / pc.z
+            u.distance = distance
+            u.centreImage = ci
+            u.radiusImage = r
+            u.inView = ci.x - r >= 0 && ci.y - r >= 0 && ci.x + r <= Double(imageCols - 1) && ci.y + r <= Double(imageRows - 1)
+            u.close = distance <= settings.closeDistance
+            let counting = u.close && f.trackingState == "normal"
+            var seen = 0, good = 0
+            var hits: [Int] = []
+            let points = cells, minConfidence = settings.minConfidence
+            f.depth.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                for (k, p) in points.enumerated() {
+                    guard let q = g.project(p) else { continue }
+                    let x = Int(q.u.rounded()), y = Int(q.v.rounded())
+                    guard x >= 0, y >= 0, x < f.cols, y < f.rows else { continue }
+                    seen += 1
+                    let i = y * f.cols + x
+                    if let c = f.confidence, c[c.startIndex + i] < minConfidence { continue }
+                    let d = Double(raw.loadUnaligned(fromByteOffset: i * 4, as: Float.self))
+                    guard d.isFinite, d > 0, abs(d - q.z) < 0.01 else { continue }
+                    good += 1
+                    hits.append(k)
+                }
+            }
+            if counting { for k in hits { counts[k] += 1 } }
+            if seen > 0 { u.goodDepthShare = Double(good) / Double(seen) }
+            let done = counts.reduce(0) { $0 + ($1 >= settings.observationsNeeded ? 1 : 0) }
+            coverage = counts.isEmpty ? 0 : Double(done) / Double(counts.count)
+            if coverage >= settings.coverageDone {
+                stop = .coverage
+            } else if u.inView, distance < settings.closeDistance + 0.05,
+                      let share = u.goodDepthShare, share < settings.depthLostShare {
+                lostRun += 1
+                if lostRun >= settings.depthLostFrames { stop = .depthLost }
+            } else {
+                lostRun = 0
+            }
+        }
+        if stop == nil, let t0 = startTimestamp, f.timestamp.isFinite, f.timestamp - t0 >= settings.maxSeconds {
+            stop = .timeLimit
+        }
+        u.coverage = coverage
+        u.stop = stop
+        return u
+    }
+}
+
+struct CloseupVideo {
+    var name: String
+    var data: Data
+    var timestamps: [Double]     // ARKit timestamps of the video frames, in order
+    var rows: Int
+    var cols: Int
+}
+
+/// What the close-up step adds to the depth bundle (same world coordinates as the photo burst).
+struct CloseupRecording {
+    var frames: [DepthBundleFrame]
+    var target: CloseupTarget
+    var stopReason: String
+    var coverage: Double
+    var minDistance: Double?
+    var settings: [String: Any]
+    var video: CloseupVideo? = nil
+}// END depth-bundle-core
 
 private func trackingString(_ state: ARCamera.TrackingState) -> String {
     switch state {
@@ -629,22 +963,49 @@ private struct FinishedCapture {
     let created: Date
 }
 
+private enum CaptureStage {
+    case idle, overview, marking, closeup, saving
+}
+
+/// Settings switch for the close-up step after each photo (on unless turned off).
+enum CloseupSetting {
+    private static let key = "CloseupStepEnabled"
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private let photoSize = 720
+    // ARKit runs at 60 fps: the close-up keeps every 3rd depth frame and every 2nd video frame.
+    private let closeupDepthStep = 3
+    private let closeupVideoStep = 2
 
     private var unsupported: Bool = false
     private var arConfiguration: ARWorldTrackingConfiguration?
     private let session = ARSession()
     private var renderer: CameraRenderer?
-    private var chosenFpsSetting: Int = 0
 
     private var sequencer = CaptureSequencer<CapturedImagePlanes>(framesBefore: 7, framesAfter: 7)
-    private var busy = false            // from the shutter press until both files are written
+    private var busy = false            // from the shutter press until the capture is written
     private var buttonOn = false        // RecordButton's own pressed/idle state
     private var frameCounter = 0
     private var statusUntil = Date.distantPast
     private var savedCount = 0
     private let writeQueue = DispatchQueue(label: "3d_exporter.write", qos: .userInitiated)
+
+    private var stage = CaptureStage.idle
+    private var pendingCapture: FinishedCapture?
+    private var tracker: CloseupTracker?
+    private var closeupFrames = 0
+    private var closeupARFrames = 0
+    private var lastDepthFrame: DepthBundleFrame?
+    private var imageRows = 1440
+    private var imageCols = 1920
+    private var videoWriter: CloseupVideoWriter?
+    private var videoUnavailable = false
+    private let overlay = CloseupOverlay()
 
     @IBOutlet private var rgbView: MetalView!
     @IBOutlet private var depthView: MetalView!
@@ -655,12 +1016,6 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
 
     func setDismissFunction(_ fn: Optional<() -> Void>) {
         self.dismissFunction = fn
-    }
-
-    override func viewWillAppear(_ animated: Bool) {
-        self.chosenFpsSetting = UserDefaults.standard.integer(forKey: FpsUserDefaultsKey)
-        if chosenFpsSetting < 0 || chosenFpsSetting >= AvailableFpsSettings.count { chosenFpsSetting = 0 }
-        updateFpsSetting()
     }
 
     override func viewDidLoad() {
@@ -677,7 +1032,19 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
         fpsButton.layer.masksToBounds = true
         fpsButton.layer.cornerRadius = 12.0
-        fpsButton.isHidden = true   // captures use every depth frame; the FPS setting does not apply
+        fpsButton.isHidden = true   // shown as Skip / Done during the close-up step
+
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: depthView.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: depthView.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: depthView.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: depthView.bottomAnchor),
+        ])
+        overlay.onMarked = { [weak self] centre, edge in
+            self?.overlayMarked(centre: centre, edge: edge)
+        }
 
         timeLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 16, weight: .medium)
         timeLabel.numberOfLines = 2
@@ -691,6 +1058,9 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        if stage == .marking || stage == .closeup {
+            finishCloseup(reason: "left_screen", keepVideo: false)
+        }
         sequencer.reset()
     }
 
@@ -715,7 +1085,15 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
 
     private func shutterButtonChanged(_ pressed: Bool) {
         buttonOn = pressed
-        guard pressed else { return }
+        guard pressed else {
+            // Pressing the button again during the close-up step ends it.
+            if stage == .marking {
+                finishCloseup(reason: "skipped")
+            } else if stage == .closeup {
+                finishCloseup(reason: "user_done")
+            }
+            return
+        }
         if unsupported {
             showUnsupportedAlert()
             return
@@ -729,6 +1107,7 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     func requestCapture() -> Bool {
         guard !busy, sequencer.requestShutter() else { return false }
         busy = true
+        stage = .overview
         showStatus("Hold still...", seconds: 10)
         return true
     }
@@ -767,6 +1146,12 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         self.renderer!.render(frame: frame)
+        imageRows = CVPixelBufferGetHeight(frame.capturedImage)
+        imageCols = CVPixelBufferGetWidth(frame.capturedImage)
+        if stage == .closeup {
+            closeupARFrames += 1
+            if (closeupARFrames - 1) % closeupVideoStep == 0 { appendVideo(frame) }
+        }
         // Copy now: holding on to ARFrames stalls the session.
         guard let depthFrame = copyDepthFrame(frame) else { return }
         process(depthFrame: depthFrame, photo: { self.copyPhotoPlanes(frame) })
@@ -775,9 +1160,21 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     /// One depth frame from the session (or a synthetic one in the Simulator test).
     func process(depthFrame: DepthBundleFrame, photo: () -> CapturedImagePlanes?) {
         frameCounter += 1
+        lastDepthFrame = depthFrame
+        if stage == .closeup {
+            closeupStep(depthFrame)
+            return
+        }
         switch sequencer.add(depthFrame, photo: photo) {
         case .finished(let frames, let photoIndex, let image):
-            finishCapture(FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date()))
+            let capture = FinishedCapture(frames: frames, photoIndex: photoIndex, photo: image, created: Date())
+            imageRows = image.rows
+            imageCols = image.cols
+            if CloseupSetting.enabled {
+                startMarking(capture)
+            } else {
+                finishCapture(capture, closeup: nil, note: "off")
+            }
         case .photoUnavailable:
             captureWritten(.failure(DepthBundleError("unsupported camera image format")))
         case .none:
@@ -788,15 +1185,150 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
     }
 
-    private func finishCapture(_ capture: FinishedCapture) {
+    // MARK: - Close-up step
+
+    private func startMarking(_ capture: FinishedCapture) {
+        pendingCapture = capture
+        stage = .marking
+        if rgbView.isHidden { viewTapped() }     // mark on the camera image, not the depth view
+        overlay.showMarking()
+        fpsButton.setTitle("Skip", for: .normal)
+        fpsButton.isHidden = false
+        showStatus("Tap wound centre,\ndrag to its edge", seconds: 600)
+    }
+
+    /// Captured-image pixel under a point of the camera view. CameraRenderer draws the landscape
+    /// image rotated 90 degrees clockwise over the whole view (texture u = view y, v = 1 - view x).
+    private func imagePoint(_ p: CGPoint) -> (x: Double, y: Double) {
+        let w = Double(max(overlay.bounds.width, 1)), h = Double(max(overlay.bounds.height, 1))
+        return (Double(p.y) / h * Double(imageCols) - 0.5, (1 - Double(p.x) / w) * Double(imageRows) - 0.5)
+    }
+
+    private func viewPoint(_ q: (x: Double, y: Double)) -> CGPoint {
+        let w = Double(overlay.bounds.width), h = Double(overlay.bounds.height)
+        return CGPoint(x: (1 - (q.y + 0.5) / Double(imageRows)) * w, y: (q.x + 0.5) / Double(imageCols) * h)
+    }
+
+    private var viewPointsPerImagePixel: CGFloat { overlay.bounds.width / CGFloat(imageRows) }
+
+    private func overlayMarked(centre: CGPoint, edge: CGPoint) {
+        markTarget(centre: imagePoint(centre), edge: imagePoint(edge))
+    }
+
+    /// The wound marked in captured-image pixels; starts the close-up recording. Internal for the
+    /// Simulator test.
+    @discardableResult
+    func markTarget(centre: (x: Double, y: Double), edge: (x: Double, y: Double)) -> Bool {
+        guard stage == .marking else { return false }
+        guard let frame = lastDepthFrame,
+              let target = CloseupTarget.mark(frame: frame, imageRows: imageRows, imageCols: imageCols,
+                                              centre: centre, edge: edge) else {
+            showStatus("No depth there.\nTap the wound again", seconds: 600)
+            overlay.showMarking()
+            return false
+        }
+        tracker = CloseupTracker(target: target, imageRows: imageRows, imageCols: imageCols)
+        closeupFrames = 0
+        closeupARFrames = 0
+        videoUnavailable = false
+        stage = .closeup
+        fpsButton.setTitle("Done", for: .normal)
+        overlay.showTracking(centre: viewPoint(target.centreImage),
+                             radius: CGFloat(target.radiusImage) * viewPointsPerImagePixel, progress: 0)
+        showStatus("Move slowly toward\nthe circle", seconds: 600)
+        return true
+    }
+
+    private func closeupStep(_ frame: DepthBundleFrame) {
+        closeupFrames += 1
+        guard tracker != nil, (closeupFrames - 1) % closeupDepthStep == 0 else { return }
+        let update = tracker!.add(frame)
+        if let c = update.centreImage, let r = update.radiusImage {
+            overlay.showTracking(centre: viewPoint(c), radius: CGFloat(r) * viewPointsPerImagePixel,
+                                 progress: update.coverage)
+        }
+        showStatus(closeupHint(update), seconds: 600)
+        if let stop = update.stop {
+            finishCloseup(reason: stop.rawValue)
+        }
+    }
+
+    private func closeupHint(_ u: CloseupTracker.Update) -> String {
+        let distance = u.distance.map { String(format: "%.1f cm", $0 * 100) } ?? "--"
+        let line = "\(distance)  covered \(Int((u.coverage * 100).rounded()))%"
+        let hint: String
+        if !u.inView {
+            hint = "keep the circle in view"
+        } else if let share = u.goodDepthShare, share < 0.5, (u.distance ?? 1) < 0.2 {
+            hint = "too close, move back a bit"
+        } else if !u.close {
+            hint = "move slowly closer"
+        } else {
+            hint = "hold here, move gently"
+        }
+        return line + "\n" + hint
+    }
+
+    private func appendVideo(_ frame: ARFrame) {
+        if videoWriter == nil && !videoUnavailable {
+            videoWriter = CloseupVideoWriter(width: CVPixelBufferGetWidth(frame.capturedImage),
+                                             height: CVPixelBufferGetHeight(frame.capturedImage))
+            videoUnavailable = videoWriter == nil
+        }
+        videoWriter?.append(frame.capturedImage, timestamp: frame.timestamp)
+    }
+
+    /// Ends the marking or close-up stage and writes the capture (with whatever the close-up recorded).
+    private func finishCloseup(reason: String, keepVideo: Bool = true) {
+        guard stage == .marking || stage == .closeup, let capture = pendingCapture else { return }
+        pendingCapture = nil
+        stage = .saving
+        overlay.hide()
+        fpsButton.isHidden = true
+        let recorded = tracker
+        tracker = nil
+        let writer = videoWriter
+        videoWriter = nil
+        guard let recorded, !recorded.frames.isEmpty else {
+            writer?.cancel()
+            finishCapture(capture, closeup: nil, note: reason)
+            return
+        }
+        let recording = CloseupRecording(frames: recorded.frames, target: recorded.target, stopReason: reason,
+                                         coverage: recorded.coverage,
+                                         minDistance: recorded.minDistance.isFinite ? recorded.minDistance : nil,
+                                         settings: recorded.settings.asDictionary)
+        guard keepVideo, let writer else {
+            writer?.cancel()
+            finishCapture(capture, closeup: recording, note: "recorded")
+            return
+        }
+        showStatus("Saving video...", seconds: 30)
+        writer.finish { data in
+            DispatchQueue.main.async { [weak self] in
+                var withVideo = recording
+                if let data {
+                    withVideo.video = CloseupVideo(name: "closeup/video.mp4", data: data, timestamps: writer.timestamps,
+                                                   rows: writer.rows, cols: writer.cols)
+                }
+                self?.finishCapture(capture, closeup: withVideo, note: "recorded")
+            }
+        }
+    }
+
+    // MARK: - Writing
+
+    private func finishCapture(_ capture: FinishedCapture, closeup: CloseupRecording?, note: String) {
+        stage = .saving
         let geometry = PhotoGeometry(sourceRows: capture.photo.rows, sourceCols: capture.photo.cols,
                                      outSize: photoSize)
         let device = deviceInfo()
-        showStatus("Saving...", seconds: 10)
+        showStatus("Saving...", seconds: 30)
         writeQueue.async {
             let result: Result<SavedCapture, Error>
             do {
-                result = .success(try RecordSessionViewController.writeCapture(capture, geometry: geometry, device: device))
+                result = .success(try RecordSessionViewController.writeCapture(capture, closeup: closeup, note: note,
+                                                                               geometry: geometry, device: device))
             } catch {
                 result = .failure(error)
             }
@@ -806,8 +1338,8 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
     }
 
-    private static func writeCapture(_ capture: FinishedCapture, geometry g: PhotoGeometry,
-                                     device: [String: Any]) throws -> SavedCapture {
+    private static func writeCapture(_ capture: FinishedCapture, closeup: CloseupRecording?, note: String,
+                                     geometry g: PhotoGeometry, device: [String: Any]) throws -> SavedCapture {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
@@ -821,15 +1353,22 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
         let zip = try DepthBundleWriter.makeBundle(frames: capture.frames, photoIndex: capture.photoIndex,
                                                    geometry: g, device: device,
+                                                   extra: ["closeup_step": note],
                                                    created: capture.created,
-                                                   photo: (name: "\(id).jpg", jpeg: jpeg))
+                                                   photo: (name: "\(id).jpg", jpeg: jpeg),
+                                                   closeup: closeup)
         // Depth bundle first, so a reader that sees the photo can expect its bundle to be complete.
         let place = try CaptureStorage.save([(name: "\(id)_depth.zip", data: zip), (name: "\(id).jpg", data: jpeg)])
-        return SavedCapture(name: "\(id) (\(capture.frames.count) frames)", place: place)
+        var name = "\(id) (\(capture.frames.count) frames"
+        if let closeup { name += " + \(closeup.frames.count) close-up" }
+        return SavedCapture(name: name + ")", place: place)
     }
 
     private func captureWritten(_ result: Result<SavedCapture, Error>) {
         busy = false
+        stage = .idle
+        overlay.hide()
+        fpsButton.isHidden = true
         switch result {
         case .success(let saved):
             savedCount += 1
@@ -902,20 +1441,20 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         }
     }
 
+    /// The xib's FPS button, reused as Skip (while marking) and Done (while recording the close-up).
     @IBAction func fpsButtonTapped() {
-        chosenFpsSetting = (chosenFpsSetting + 1) % AvailableFpsSettings.count
-        updateFpsSetting()
-        UserDefaults.standard.set(chosenFpsSetting, forKey: FpsUserDefaultsKey)
+        switch stage {
+        case .marking:
+            finishCloseup(reason: "skipped")
+        case .closeup:
+            finishCloseup(reason: "user_done")
+        default:
+            break
+        }
     }
 
     private func setViewProperties() {
         self.view.backgroundColor = UIColor(named: "BackgroundColor")
-    }
-
-    private func updateFpsSetting() {
-        let fps = AvailableFpsSettings[chosenFpsSetting]
-        let buttonLabel: String = "\(fps) fps"
-        fpsButton.setTitle(buttonLabel, for: UIControl.State.normal)
     }
 
     private func showUnsupportedAlert() {
@@ -926,7 +1465,6 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         self.present(alert, animated: true)
     }
 }
-
 private struct SavedCapture {
     let name: String
     let place: CaptureStorage.Place
@@ -1071,5 +1609,180 @@ enum CaptureStorage {
             for url in written { try? FileManager.default.removeItem(at: url) }
             throw error
         }
+    }
+}
+
+// MARK: - Close-up step views and video
+
+/// Drawn over the camera view. While marking, a touch sets the wound centre and the drag sets its
+/// edge; while recording, it shows the marked circle where it is now and a ring for coverage.
+final class CloseupOverlay: UIView {
+    var onMarked: ((CGPoint, CGPoint) -> Void)?
+    private let circle = CAShapeLayer()
+    private let ring = CAShapeLayer()
+    private let dot = CAShapeLayer()
+    private var marking = false
+    private var touchStart: CGPoint?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+        circle.fillColor = UIColor.clear.cgColor
+        circle.strokeColor = UIColor.white.cgColor
+        circle.lineWidth = 2
+        circle.lineDashPattern = [6, 4]
+        ring.fillColor = UIColor.clear.cgColor
+        ring.strokeColor = UIColor.systemGreen.cgColor
+        ring.lineWidth = 6
+        ring.lineCap = .round
+        dot.fillColor = UIColor.systemRed.cgColor
+        for l in [circle, ring, dot] { layer.addSublayer(l) }
+        hide()
+    }
+
+    func hide() {
+        isHidden = true
+        marking = false
+        touchStart = nil
+        clear()
+    }
+
+    func showMarking() {
+        isHidden = false
+        marking = true
+        isUserInteractionEnabled = true
+    }
+
+    func showTracking(centre: CGPoint, radius: CGFloat, progress: Double) {
+        isHidden = false
+        marking = false
+        isUserInteractionEnabled = false
+        draw(centre: centre, radius: radius, progress: progress)
+    }
+
+    private func clear() {
+        circle.path = nil
+        ring.path = nil
+        dot.path = nil
+    }
+
+    private func draw(centre: CGPoint, radius: CGFloat, progress: Double?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let r = max(radius, 4)
+        circle.path = UIBezierPath(arcCenter: centre, radius: r, startAngle: 0, endAngle: 2 * .pi, clockwise: true).cgPath
+        dot.path = UIBezierPath(ovalIn: CGRect(x: centre.x - 5, y: centre.y - 5, width: 10, height: 10)).cgPath
+        if let progress {
+            ring.path = UIBezierPath(arcCenter: centre, radius: r + 8, startAngle: -.pi / 2, endAngle: 1.5 * .pi,
+                                     clockwise: true).cgPath
+            ring.strokeEnd = CGFloat(min(max(progress, 0), 1))
+        } else {
+            ring.path = nil
+        }
+        CATransaction.commit()
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard marking, let t = touches.first else { return }
+        let p = t.location(in: self)
+        touchStart = p
+        draw(centre: p, radius: 4, progress: nil)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard marking, let s = touchStart, let t = touches.first else { return }
+        let p = t.location(in: self)
+        draw(centre: s, radius: hypot(p.x - s.x, p.y - s.y), progress: nil)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard marking, let s = touchStart, let t = touches.first else { return }
+        touchStart = nil
+        onMarked?(s, t.location(in: self))
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchStart = nil
+    }
+}
+
+/// HEVC video of the camera image during the close-up step. Pixels stay landscape, as captured;
+/// the track is tagged to play upright.
+final class CloseupVideoWriter {
+    let url: URL
+    let rows: Int
+    let cols: Int
+    private(set) var timestamps: [Double] = []
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var firstTimestamp: Double?
+
+    init?(width: Int, height: Int) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("closeup_\(UUID().uuidString).mp4")
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return nil }
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 8_000_000],
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = true
+        input.transform = CGAffineTransform(rotationAngle: .pi / 2)
+        guard writer.canAdd(input) else { return nil }
+        writer.add(input)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        guard writer.startWriting() else { return nil }
+        self.url = url
+        self.rows = height
+        self.cols = width
+        self.writer = writer
+        self.input = input
+        self.adaptor = adaptor
+    }
+
+    func append(_ buffer: CVPixelBuffer, timestamp: Double) {
+        guard writer.status == .writing else { return }
+        if firstTimestamp == nil {
+            firstTimestamp = timestamp
+            writer.startSession(atSourceTime: .zero)
+        }
+        guard input.isReadyForMoreMediaData, let t0 = firstTimestamp else { return }
+        let time = CMTime(seconds: timestamp - t0, preferredTimescale: 6000)
+        if adaptor.append(buffer, withPresentationTime: time) {
+            timestamps.append(timestamp)
+        }
+    }
+
+    /// The finished file's bytes, or nil if nothing was written or encoding failed. `done` runs on
+    /// any queue.
+    func finish(_ done: @escaping (Data?) -> Void) {
+        guard firstTimestamp != nil, writer.status == .writing else {
+            cancel()
+            done(nil)
+            return
+        }
+        input.markAsFinished()
+        writer.finishWriting { [self] in
+            let data = writer.status == .completed ? try? Data(contentsOf: url) : nil
+            try? FileManager.default.removeItem(at: url)
+            done(data)
+        }
+    }
+
+    func cancel() {
+        if writer.status == .writing { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: url)
     }
 }
