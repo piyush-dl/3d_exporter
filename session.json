@@ -5,8 +5,12 @@
  "started": "2026-12-31T09:37:49Z",
  "ends_by": "2026-12-31T15:07:47Z",
  "idle_minutes": 45.0,
- "runs": 0,
- "state": "idle",
- "sha": null,
- "updated": "2026-12-31T09:37:49Z"
+ "runs": 1,
+ "state": "running",
+ "sha": "080c1712bdcaec00536985ad5db14f6c8bf5410c",
+ "updated": "2026-12-31T09:38:14Z",
+ "subject": "Depth zip carries a copy of the photo, so one file is the whole capture; Settings text: OneDrive cannot be picked",
+ "dir": "runs/001_080c171",
+ "ok": null,
+ "steps": null
 }
