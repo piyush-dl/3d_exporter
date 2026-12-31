@@ -6,9 +6,9 @@
  "ends_by": "2026-12-31T20:23:01Z",
  "idle_minutes": 45.0,
  "runs": 1,
- "state": "idle",
+ "state": "ended",
  "sha": "7cbdac337a182ed999a564a22ae92baf29bcfb24",
- "updated": "2026-12-31T15:12:53Z",
+ "updated": "2026-12-31T15:15:15Z",
  "subject": "AVF mode: ARKit reference pass after the close-up (posed sceneDepth + video under arkit_reference/ for PC registration)",
  "dir": "runs/001_7cbdac3",
  "ok": true,
@@ -56,5 +56,6 @@
    "log": "08_simulator_test_capture_screen_unsupporte.log"
   }
  ],
- "seconds": 1156.6
+ "seconds": 1156.6,
+ "reason": "job cancelled"
 }
